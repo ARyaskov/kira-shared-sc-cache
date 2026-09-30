@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::atomic::{replace_atomically, temp_sibling_path};
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, check_range, le_bytes, read_f32, read_u32, read_u64, section_slice,
-    write_at, write_f32, write_u32, write_u64,
+    to_usize, write_at, write_f32, write_u32, write_u64,
 };
 use crate::crc64::{Crc64Ecma, crc64_ecma};
 use crate::string_table::{StringTableView, encode_string_table};
@@ -648,13 +648,16 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
     };
     transform.validate().map_err(|m| format_error(path, m))?;
 
-    let values_offset = read_u64(header, 40) as usize;
-    let values_bytes = read_u64(header, 48) as usize;
-    let gene_names_offset = read_u64(header, 56) as usize;
-    let gene_names_bytes = read_u64(header, 64) as usize;
-    let sample_names_offset = read_u64(header, 72) as usize;
-    let sample_names_bytes = read_u64(header, 80) as usize;
-    let file_bytes = read_u64(header, 88) as usize;
+    let field = |offset: usize, what: &str| -> Result<usize, ExprBinError> {
+        to_usize(read_u64(header, offset), what).map_err(|m| format_error(path, m))
+    };
+    let values_offset = field(40, "values_offset")?;
+    let values_bytes = field(48, "values_bytes")?;
+    let gene_names_offset = field(56, "gene_names_offset")?;
+    let gene_names_bytes = field(64, "gene_names_bytes")?;
+    let sample_names_offset = field(72, "sample_names_offset")?;
+    let sample_names_bytes = field(80, "sample_names_bytes")?;
+    let file_bytes = field(88, "file_bytes")?;
 
     let values_len = genes
         .checked_mul(samples)

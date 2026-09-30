@@ -50,6 +50,13 @@ pub(crate) unsafe fn section_slice<'a, T: LeBytes>(
     }
 }
 
+/// Convert an on-disk `u64` size or offset to `usize`, failing instead of
+/// truncating on hosts whose address space is narrower than the value.
+pub(crate) fn to_usize(value: u64, what: &str) -> Result<usize, String> {
+    usize::try_from(value)
+        .map_err(|_| format!("{what} {value} exceeds the address space of this host"))
+}
+
 /// Bounds-check `offset..offset + len` against `bytes` and return the range.
 pub(crate) fn check_range(
     bytes: &[u8],

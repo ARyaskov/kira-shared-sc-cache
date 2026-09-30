@@ -15,7 +15,7 @@ use crate::blocks::{
 };
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, aligned_end, check_range, le_bytes, read_u16, read_u32, read_u64,
-    section_slice, write_at, write_u16, write_u32, write_u64,
+    section_slice, to_usize, write_at, write_u16, write_u32, write_u64,
 };
 use crate::crc64::{Crc64Ecma, crc64_ecma};
 use crate::string_table::{StringTableView, encode_string_table, parse_string_table};
@@ -284,7 +284,7 @@ pub fn read_shared_cache_header(path: &Path) -> Result<SharedCacheHeader, Shared
     }
     let mut header = [0u8; HEADER_SIZE];
     file.read_exact(&mut header).map_err(io)?;
-    parse_header(path, &header, metadata.len() as usize)
+    parse_header(path, &header, file_len(path, metadata.len())?)
 }
 
 /// `(n_genes, n_cells)` from the validated header; header-only, see
@@ -395,22 +395,25 @@ pub fn mmap_shared_cache_with(
     }
 
     let header = &mmap[..HEADER_SIZE];
-    let parsed = parse_header(path, header, metadata.len() as usize)?;
+    let parsed = parse_header(path, header, file_len(path, metadata.len())?)?;
 
-    let n_genes = read_u64(header, 16) as usize;
-    let n_cells = read_u64(header, 24) as usize;
-    let nnz = read_u64(header, 32) as usize;
+    let field = |offset: usize, what: &str| -> Result<usize, SharedCacheError> {
+        to_usize(read_u64(header, offset), what).map_err(|m| format_error(path, &m))
+    };
+    let n_genes = field(16, "n_genes")?;
+    let n_cells = field(24, "n_cells")?;
+    let nnz = field(32, "nnz")?;
 
-    let genes_table_offset = read_u64(header, 40) as usize;
-    let genes_table_bytes = read_u64(header, 48) as usize;
-    let barcodes_table_offset = read_u64(header, 56) as usize;
-    let barcodes_table_bytes = read_u64(header, 64) as usize;
-    let col_ptr_offset = read_u64(header, 72) as usize;
-    let row_idx_offset = read_u64(header, 80) as usize;
-    let values_u32_offset = read_u64(header, 88) as usize;
+    let genes_table_offset = field(40, "genes_table_offset")?;
+    let genes_table_bytes = field(48, "genes_table_bytes")?;
+    let barcodes_table_offset = field(56, "barcodes_table_offset")?;
+    let barcodes_table_bytes = field(64, "barcodes_table_bytes")?;
+    let col_ptr_offset = field(72, "col_ptr_offset")?;
+    let row_idx_offset = field(80, "row_idx_offset")?;
+    let values_u32_offset = field(88, "values_u32_offset")?;
 
-    let n_blocks = read_u64(header, 96) as usize;
-    let blocks_offset = read_u64(header, 104) as usize;
+    let n_blocks = field(96, "n_blocks")?;
+    let blocks_offset = field(104, "blocks_offset")?;
 
     // The block table sits right after values_u32; its entries are needed to
     // finish the layout, so validate it before anything else past the header.
@@ -442,7 +445,10 @@ pub fn mmap_shared_cache_with(
             entries.push(BlockEntry::decode(entry).map_err(|m| format_error(path, &m))?);
         }
     }
-    let block_sizes: Vec<usize> = entries.iter().map(|e| e.bytes as usize).collect();
+    let block_sizes = entries
+        .iter()
+        .map(|e| to_usize(e.bytes, "block size").map_err(|m| format_error(path, &m)))
+        .collect::<Result<Vec<usize>, _>>()?;
     let layout = canonical_layout(
         path,
         n_cells,
@@ -472,7 +478,7 @@ pub fn mmap_shared_cache_with(
         }
     }
     for (i, (entry, expected)) in entries.iter().zip(&layout.blocks).enumerate() {
-        if entry.offset as usize != expected.start {
+        if entry.offset != expected.start as u64 {
             return Err(format_error(
                 path,
                 &format!(
@@ -1098,7 +1104,8 @@ fn parse_header(
         return Err(format_error(path, "unsupported header size"));
     }
 
-    let file_bytes = read_u64(header, 112) as usize;
+    let file_bytes =
+        to_usize(read_u64(header, 112), "file_bytes").map_err(|m| format_error(path, &m))?;
     if file_bytes != file_len {
         return Err(format_error(path, "file_bytes mismatch"));
     }
@@ -1250,7 +1257,7 @@ fn scan_csc(
     if col_ptr[0] != 0 {
         return Err(format_error(path, "col_ptr[0] must be 0"));
     }
-    if *col_ptr.last().unwrap_or(&0) as usize != nnz {
+    if *col_ptr.last().unwrap_or(&0) != nnz as u64 {
         return Err(format_error(path, "col_ptr[n_cells] must equal nnz"));
     }
     if row_idx.len() != nnz || values_u32.len() != nnz {
@@ -1271,11 +1278,13 @@ fn scan_csc(
         if col_ptr[obs] > col_ptr[obs + 1] {
             return Err(format_error(path, "col_ptr must be monotonic"));
         }
-        let start = col_ptr[obs] as usize;
-        let end = col_ptr[obs + 1] as usize;
-        if end > nnz {
+        // col_ptr is monotone and ends at nnz (checked above), so both
+        // entries fit in usize once `end <= nnz` holds.
+        if col_ptr[obs + 1] > nnz as u64 {
             return Err(format_error(path, "col_ptr entry exceeds nnz"));
         }
+        let start = col_ptr[obs] as usize;
+        let end = col_ptr[obs + 1] as usize;
 
         let mut prev: Option<u32> = None;
         let mut libsize = 0u64;
@@ -1339,4 +1348,9 @@ pub(crate) fn format_error(path: &Path, message: &str) -> SharedCacheError {
         path: path.to_path_buf(),
         message: message.to_string(),
     }
+}
+
+/// File length as `usize`, failing on hosts that cannot address it.
+fn file_len(path: &Path, len: u64) -> Result<usize, SharedCacheError> {
+    to_usize(len, "file length").map_err(|m| format_error(path, &m))
 }
