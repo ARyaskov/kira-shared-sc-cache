@@ -1,28 +1,34 @@
 //! CRC-64/ECMA-182 used for header and payload checksums.
+//!
+//! The hot path uses slicing-by-8 (eight 256-entry tables, 16 KiB) and
+//! processes 8 bytes per step; the tail falls back to byte-at-a-time.
 
 const CRC64_ECMA_POLY: u64 = 0x42F0_E1EB_A9EA_3693;
 
-static CRC_TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
+static CRC_TABLES: std::sync::OnceLock<Box<[[u64; 256]; 8]>> = std::sync::OnceLock::new();
 
-fn crc_table() -> &'static [u64; 256] {
-    CRC_TABLE.get_or_init(|| {
-        let mut table = [0u64; 256];
-        let mut byte = 0usize;
-        while byte < 256 {
+fn crc_tables() -> &'static [[u64; 256]; 8] {
+    CRC_TABLES.get_or_init(|| {
+        let mut tables = Box::new([[0u64; 256]; 8]);
+        for byte in 0..256usize {
             let mut crc = (byte as u64) << 56;
-            let mut bit = 0;
-            while bit < 8 {
+            for _ in 0..8 {
                 if crc & 0x8000_0000_0000_0000 != 0 {
                     crc = (crc << 1) ^ CRC64_ECMA_POLY;
                 } else {
                     crc <<= 1;
                 }
-                bit += 1;
             }
-            table[byte] = crc;
-            byte += 1;
+            tables[0][byte] = crc;
         }
-        table
+        // tables[k][b] is the contribution of byte b when k more bytes follow.
+        for k in 1..8 {
+            for byte in 0..256usize {
+                let prev = tables[k - 1][byte];
+                tables[k][byte] = (prev << 8) ^ tables[0][(prev >> 56) as usize];
+            }
+        }
+        tables
     })
 }
 
@@ -46,11 +52,23 @@ impl Crc64Ecma {
     }
 
     pub fn update(&mut self, bytes: &[u8]) {
-        let table = crc_table();
+        let t = crc_tables();
         let mut crc = self.crc;
-        for &b in bytes {
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            crc ^= u64::from_be_bytes(*chunk);
+            crc = t[7][(crc >> 56) as usize]
+                ^ t[6][(crc >> 48) as u8 as usize]
+                ^ t[5][(crc >> 40) as u8 as usize]
+                ^ t[4][(crc >> 32) as u8 as usize]
+                ^ t[3][(crc >> 24) as u8 as usize]
+                ^ t[2][(crc >> 16) as u8 as usize]
+                ^ t[1][(crc >> 8) as u8 as usize]
+                ^ t[0][crc as u8 as usize];
+        }
+        for &b in tail {
             let idx = ((crc >> 56) as u8) ^ b;
-            crc = (crc << 8) ^ table[idx as usize];
+            crc = (crc << 8) ^ t[0][idx as usize];
         }
         self.crc = crc;
     }
@@ -87,26 +105,42 @@ mod tests {
     }
 
     #[test]
-    fn crc64_table_matches_bitwise() {
-        let samples: &[&[u8]] = &[
-            b"",
-            b"x",
-            b"123456789",
-            b"The quick brown fox jumps over the lazy dog",
-            &[0u8; 256],
-        ];
-        for s in samples {
-            assert_eq!(crc64_ecma(s), bitwise_crc64_ecma(s), "input={s:?}");
-        }
+    fn crc64_check_value() {
+        assert_eq!(crc64_ecma(b"123456789"), 0x6c40_df5f_0b49_7347);
     }
 
     #[test]
-    fn crc64_streaming_matches_one_shot() {
-        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let mut hasher = Crc64Ecma::new();
-        for chunk in data.chunks(37) {
-            hasher.update(chunk);
+    fn crc64_sliced_matches_bitwise_for_all_small_lengths() {
+        // Deterministic pseudo-random bytes; every length 0..=100 exercises
+        // every tail size and several full 8-byte chunks.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let data: Vec<u8> = (0..100)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        for len in 0..=data.len() {
+            assert_eq!(
+                crc64_ecma(&data[..len]),
+                bitwise_crc64_ecma(&data[..len]),
+                "len={len}"
+            );
         }
-        assert_eq!(hasher.finalize(), crc64_ecma(&data));
+        assert_eq!(crc64_ecma(&[0u8; 256]), bitwise_crc64_ecma(&[0u8; 256]));
+    }
+
+    #[test]
+    fn crc64_streaming_matches_one_shot_at_every_split() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let expected = crc64_ecma(&data);
+        for split in [0, 1, 7, 8, 9, 37, 500, 999, 1000] {
+            let mut hasher = Crc64Ecma::new();
+            hasher.update(&data[..split]);
+            hasher.update(&data[split..]);
+            assert_eq!(hasher.finalize(), expected, "split={split}");
+        }
     }
 }
