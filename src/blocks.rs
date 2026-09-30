@@ -34,6 +34,10 @@ pub enum BlockKind {
     /// `u32[n_genes]`: number of cells with a non-zero count per row.
     /// Verified on read.
     GeneNCells = 6,
+    /// Named layer sharing the sparsity pattern of the main matrix:
+    /// `nnz` values parallel to `row_idx`, `u32` or `f32` per `flags`.
+    /// Several layer blocks may follow each other, sorted by name.
+    Layer = 7,
 }
 
 impl BlockKind {
@@ -45,9 +49,69 @@ impl BlockKind {
             4 => Some(Self::CellLibsize),
             5 => Some(Self::GeneTotals),
             6 => Some(Self::GeneNCells),
+            7 => Some(Self::Layer),
             _ => None,
         }
     }
+}
+
+/// Element type of a [`BlockKind::Layer`] payload, stored in `flags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum LayerDtype {
+    /// Integer counts (e.g. spliced / unspliced UMIs).
+    U32 = 1,
+    /// Real-valued counts (e.g. ambient-corrected), finite.
+    F32 = 2,
+}
+
+impl LayerDtype {
+    pub(crate) fn from_flags(flags: u32) -> Option<Self> {
+        match flags {
+            1 => Some(Self::U32),
+            2 => Some(Self::F32),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn element_size(self) -> usize {
+        match self {
+            Self::U32 => 4,
+            Self::F32 => 4,
+        }
+    }
+}
+
+/// Layer values to write; length must equal `nnz` of the main matrix. Zeros
+/// are allowed (the layer may be sparser than the main matrix).
+#[derive(Debug, Clone, Copy)]
+pub enum LayerInput<'a> {
+    U32(&'a [u32]),
+    F32(&'a [f32]),
+}
+
+/// A named layer to write alongside the main matrix.
+///
+/// Well-known names: `spliced`, `unspliced`, `ambiguous` (RNA velocity
+/// layers, `u32`) and `ambient_corrected` (`f32`).
+#[derive(Debug, Clone, Copy)]
+pub struct Layer<'a> {
+    pub name: &'a str,
+    pub values: LayerInput<'a>,
+}
+
+/// Name and element type of a stored layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerMeta {
+    pub name: String,
+    pub dtype: LayerDtype,
+}
+
+/// Zero-copy view of a stored layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LayerValues<'a> {
+    U32(&'a [u32]),
+    F32(&'a [f32]),
 }
 
 /// One decoded block table entry.

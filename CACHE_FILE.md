@@ -148,7 +148,8 @@ end rounded up to 64 bytes; `file_bytes` is the end of the last payload. The
 reader recomputes these offsets from `bytes` and rejects any deviation, as for
 the base sections. `data_crc64` covers the table and every payload.
 
-Entries MUST be sorted by ascending `kind`; a kind MAY appear at most once.
+Entries MUST be sorted by ascending `kind`; a kind MAY appear at most once,
+except `Layer`, whose entries MUST be sorted by strictly ascending `name`.
 Readers MUST reject unknown kinds (the minor version is bumped whenever a
 kind is added).
 
@@ -162,6 +163,7 @@ kind is added).
 | 4 | `CellLibsize` | `u64[n_cells]` | sum of `values_u32` per column over all rows |
 | 5 | `GeneTotals` | `u64[n_genes]` | sum of `values_u32` per row |
 | 6 | `GeneNCells` | `u32[n_genes]` | number of cells with a non-zero count per row |
+| 7 | `Layer` | `u32[nnz]` or `f32[nnz]` | named layer parallel to `row_idx`; `flags` = 1 for `u32`, 2 for `f32`; `name` required |
 
 Blocks 4-6 are written by every conforming producer and verified by the
 reader against the CSC arrays, so all consumers share identical per-cell and
@@ -194,3 +196,24 @@ they analyse instead of summing across modalities.
 
 Other keys are producer-defined and MUST NOT start with `source.` or collide
 with the keys above.
+
+### 5.4 Layers
+
+A `Layer` block stores one value per structural non-zero of the main matrix,
+in the same order as `row_idx`, so it shares `col_ptr`/`row_idx` and needs no
+index arrays of its own. Unlike `values_u32`, a layer MAY contain zeros: the
+layer's own sparsity pattern is a subset of the main pattern. `f32` layers
+MUST be finite (no NaN, no infinities).
+
+Well-known names:
+
+| name | dtype | meaning |
+| --- | --- | --- |
+| `spliced` | `u32` | spliced UMIs (RNA velocity / nuclear-fraction QC) |
+| `unspliced` | `u32` | unspliced (intronic) UMIs |
+| `ambiguous` | `u32` | UMIs that cannot be assigned |
+| `ambient_corrected` | `f32` | counts after ambient-RNA correction (e.g. SoupX, CellBender) |
+
+For the velocity layers `spliced + unspliced + ambiguous` SHOULD equal
+`values_u32` at every position; `values_u32` stays the authoritative raw
+count matrix.

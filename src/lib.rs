@@ -6,7 +6,10 @@ pub mod naming;
 pub mod organelle_bin;
 pub(crate) mod string_table;
 
-pub use blocks::{BlockKind, MatrixState, Provenance, SourceFile};
+pub use blocks::{
+    BlockKind, Layer, LayerDtype, LayerInput, LayerMeta, LayerValues, MatrixState, Provenance,
+    SourceFile,
+};
 pub use crc64::{Crc64Ecma, crc64_ecma};
 pub use expr_bin::{
     ExprBinError, ExprBinMmap, ExprCacheMode, mmap_expr_bin, write_expr_bin,

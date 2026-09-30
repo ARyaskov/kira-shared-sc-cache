@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use thiserror::Error;
 
-use crate::blocks::{BLOCK_ENTRY_SIZE, BLOCK_NAME_MAX, BlockEntry, BlockKind, Provenance};
+use crate::blocks::{
+    BLOCK_ENTRY_SIZE, BLOCK_NAME_MAX, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput,
+    LayerMeta, LayerValues, Provenance,
+};
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, aligned_end, check_range, le_bytes, read_u16, read_u32, read_u64,
     section_slice, write_at, write_u16, write_u32, write_u64,
@@ -63,6 +66,7 @@ pub struct SharedCacheMmap {
     cell_libsize_range: Option<Range<usize>>,
     gene_totals_range: Option<Range<usize>>,
     gene_n_cells_range: Option<Range<usize>>,
+    layers: Vec<(LayerMeta, Range<usize>)>,
 }
 
 impl SharedCacheMmap {
@@ -143,6 +147,26 @@ impl SharedCacheMmap {
             .map(|r| unsafe { section_slice::<u32>(&self.mmap, r) })
     }
 
+    /// Stored layers, sorted by name.
+    pub fn layers(&self) -> impl ExactSizeIterator<Item = &LayerMeta> {
+        self.layers.iter().map(|(meta, _)| meta)
+    }
+
+    /// Values of the layer called `name`, parallel to `row_idx`.
+    pub fn layer(&self, name: &str) -> Option<LayerValues<'_>> {
+        let idx = self
+            .layers
+            .binary_search_by(|(meta, _)| meta.name.as_str().cmp(name))
+            .ok()?;
+        let (meta, r) = &self.layers[idx];
+        // SAFETY: see `cell_libsize`; the payload length was checked to be
+        // nnz * element_size on open.
+        Some(match meta.dtype {
+            LayerDtype::U32 => LayerValues::U32(unsafe { section_slice::<u32>(&self.mmap, r) }),
+            LayerDtype::F32 => LayerValues::F32(unsafe { section_slice::<f32>(&self.mmap, r) }),
+        })
+    }
+
     /// CRC-64/ECMA-182 of the payload (`header_size..file_bytes`), verified
     /// on open. `None` for legacy format 1.0 files, which carry no payload
     /// checksum.
@@ -201,6 +225,9 @@ pub struct SharedCacheWriteInput<'a> {
     pub feature_types: Option<&'a [String]>,
     /// Producer / sample provenance (block `Provenance`).
     pub provenance: Option<&'a Provenance>,
+    /// Additional layers sharing the sparsity pattern (blocks `Layer`);
+    /// names must be unique, at most 32 bytes.
+    pub layers: &'a [Layer<'a>],
 }
 
 pub fn validate_dimensions(path: &Path) -> Result<(u64, u64), SharedCacheError> {
@@ -398,7 +425,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
     let stats = scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?;
 
-    let blocks = decode_blocks(path, &mmap, &entries, &layout.blocks, n_genes, &stats)?;
+    let blocks = decode_blocks(path, &mmap, &entries, &layout.blocks, n_genes, nnz, &stats)?;
 
     Ok(SharedCacheMmap {
         mmap,
@@ -417,6 +444,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         cell_libsize_range: blocks.cell_libsize_range,
         gene_totals_range: blocks.gene_totals_range,
         gene_n_cells_range: blocks.gene_n_cells_range,
+        layers: blocks.layers,
     })
 }
 
@@ -429,33 +457,43 @@ struct DecodedBlocks {
     cell_libsize_range: Option<Range<usize>>,
     gene_totals_range: Option<Range<usize>>,
     gene_n_cells_range: Option<Range<usize>>,
+    layers: Vec<(LayerMeta, Range<usize>)>,
 }
 
 /// Validate the block table and decode every block.
 ///
-/// Entries must be sorted by ascending kind; a kind may appear once.
+/// Entries must be sorted by ascending kind; a kind may appear once, except
+/// `Layer`, whose entries are sorted by strictly ascending name.
 fn decode_blocks(
     path: &Path,
     mmap: &Mmap,
     entries: &[BlockEntry],
     ranges: &[Range<usize>],
     n_genes: usize,
+    nnz: usize,
     stats: &CscStats,
 ) -> Result<DecodedBlocks, SharedCacheError> {
     let mut out = DecodedBlocks::default();
-    let mut prev_kind: Option<u32> = None;
+    let mut prev: Option<(u32, &str)> = None;
     for (entry, r) in entries.iter().zip(ranges) {
         let kind = BlockKind::from_u32(entry.kind)
             .ok_or_else(|| format_error(path, &format!("unknown block kind {}", entry.kind)))?;
-        if let Some(prev) = prev_kind
-            && entry.kind <= prev
-        {
-            return Err(format_error(
-                path,
-                "block table must be sorted by ascending kind without duplicates",
-            ));
+        if let Some((prev_kind, prev_name)) = prev {
+            let ordered = match entry.kind.cmp(&prev_kind) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => {
+                    kind == BlockKind::Layer && entry.name.as_str() > prev_name
+                }
+                std::cmp::Ordering::Less => false,
+            };
+            if !ordered {
+                return Err(format_error(
+                    path,
+                    "block table must be sorted by ascending kind (and layer name) without duplicates",
+                ));
+            }
         }
-        prev_kind = Some(entry.kind);
+        prev = Some((entry.kind, entry.name.as_str()));
 
         let payload = &mmap[r.clone()];
         let table = |expected: Option<usize>, name: &str| {
@@ -523,9 +561,47 @@ fn decode_blocks(
                 }
                 out.gene_n_cells_range = Some(r.clone());
             }
+            BlockKind::Layer => {
+                if entry.name.is_empty() {
+                    return Err(format_error(path, "Layer block must be named"));
+                }
+                let dtype = LayerDtype::from_flags(entry.flags).ok_or_else(|| {
+                    format_error(path, &format!("unknown layer dtype flags {}", entry.flags))
+                })?;
+                if r.len() != nnz * dtype.element_size() {
+                    return Err(format_error(
+                        path,
+                        &format!("layer {:?} must hold nnz values", entry.name),
+                    ));
+                }
+                if dtype == LayerDtype::F32 {
+                    // SAFETY: see CellLibsize.
+                    let values = unsafe { section_slice::<f32>(mmap, r) };
+                    validate_finite(path, values, &entry.name)?;
+                }
+                out.layers.push((
+                    LayerMeta {
+                        name: entry.name.clone(),
+                        dtype,
+                    },
+                    r.clone(),
+                ));
+            }
         }
     }
     Ok(out)
+}
+
+/// Real-valued layers must not carry NaN or infinities: they would poison
+/// every downstream sum silently.
+fn validate_finite(path: &Path, values: &[f32], layer: &str) -> Result<(), SharedCacheError> {
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(format_error(
+            path,
+            &format!("layer {layer:?} contains non-finite values"),
+        ));
+    }
+    Ok(())
 }
 
 /// View a numeric block payload; its length must be a whole number of `T`.
@@ -635,9 +711,48 @@ fn build_blocks<'a>(
         payload: Cow::Owned(le_bytes(&stats.gene_n_cells).to_vec()),
     });
 
+    let nnz = input.values_u32.len();
+    let mut layers: Vec<&Layer<'a>> = input.layers.iter().collect();
+    layers.sort_by(|a, b| a.name.cmp(b.name));
+    for pair in layers.windows(2) {
+        if pair[0].name == pair[1].name {
+            return Err(format_error(
+                path,
+                &format!("duplicate layer name {:?}", pair[0].name),
+            ));
+        }
+    }
+    for layer in layers {
+        if layer.name.is_empty() {
+            return Err(format_error(path, "layer name must not be empty"));
+        }
+        let (flags, payload): (u32, &'a [u8]) = match layer.values {
+            LayerInput::U32(v) => (LayerDtype::U32 as u32, le_bytes(v)),
+            LayerInput::F32(v) => {
+                validate_finite(path, v, layer.name)?;
+                (LayerDtype::F32 as u32, le_bytes(v))
+            }
+        };
+        if payload.len() != nnz * 4 {
+            return Err(format_error(
+                path,
+                &format!("layer {:?} must hold nnz values", layer.name),
+            ));
+        }
+        blocks.push(PendingBlock {
+            kind: BlockKind::Layer,
+            flags,
+            name: layer.name,
+            payload: Cow::Borrowed(payload),
+        });
+    }
+
     for b in &blocks {
         if b.name.len() > BLOCK_NAME_MAX {
-            return Err(format_error(path, "block name exceeds 32 bytes"));
+            return Err(format_error(
+                path,
+                &format!("block name {:?} exceeds 32 bytes", b.name),
+            ));
         }
     }
     Ok(blocks)

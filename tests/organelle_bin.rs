@@ -6,9 +6,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kira_shared_sc_cache::{
-    MatrixState, Provenance, SHARED_CACHE_BASENAME, SharedCacheError, SharedCacheWriteInput,
-    SourceFile, crc64_ecma, mmap_shared_cache, read_shared_cache_owned,
-    resolve_shared_cache_filename, validate_dimensions, write_shared_cache,
+    Layer, LayerDtype, LayerInput, LayerValues, MatrixState, Provenance, SHARED_CACHE_BASENAME,
+    SharedCacheError, SharedCacheWriteInput, SourceFile, crc64_ecma, mmap_shared_cache,
+    read_shared_cache_owned, resolve_shared_cache_filename, validate_dimensions,
+    write_shared_cache,
 };
 
 const HEADER_SIZE: usize = 256;
@@ -588,10 +589,30 @@ fn write_tiny_with_blocks(path: &std::path::Path) -> (Vec<String>, Vec<String>, 
             feature_ids: Some(&ids),
             feature_types: Some(&types),
             provenance: Some(&prov),
+            layers: &[],
         },
     )
     .expect("write");
     (ids, types, prov)
+}
+
+fn write_tiny_with_layers(
+    path: &std::path::Path,
+    layers: &[Layer<'_>],
+) -> Result<(), SharedCacheError> {
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    write_shared_cache(
+        path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+            layers,
+            ..Default::default()
+        },
+    )
 }
 
 #[test]
@@ -773,6 +794,155 @@ fn rejects_stats_block_that_disagrees_with_matrix() {
     match mmap_shared_cache(&path) {
         Err(SharedCacheError::Format { message, .. }) => {
             assert!(message.contains("disagrees"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn roundtrip_layers_sorted_by_name() {
+    let path = temp_file("layers_rt");
+    let spliced = [1u32, 1, 3, 2];
+    let unspliced = [0u32, 1, 1, 3];
+    let corrected = [0.9f32, 1.8, 3.7, 4.9];
+    write_tiny_with_layers(
+        &path,
+        &[
+            Layer {
+                name: "unspliced",
+                values: LayerInput::U32(&unspliced),
+            },
+            Layer {
+                name: "spliced",
+                values: LayerInput::U32(&spliced),
+            },
+            Layer {
+                name: "ambient_corrected",
+                values: LayerInput::F32(&corrected),
+            },
+        ],
+    )
+    .expect("write");
+
+    let view = mmap_shared_cache(&path).expect("mmap");
+    let names: Vec<&str> = view.layers().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["ambient_corrected", "spliced", "unspliced"]);
+    assert_eq!(view.layers().next().unwrap().dtype, LayerDtype::F32);
+    assert_eq!(view.layer("spliced"), Some(LayerValues::U32(&spliced[..])));
+    assert_eq!(
+        view.layer("unspliced"),
+        Some(LayerValues::U32(&unspliced[..]))
+    );
+    assert_eq!(
+        view.layer("ambient_corrected"),
+        Some(LayerValues::F32(&corrected[..]))
+    );
+    assert_eq!(view.layer("missing"), None);
+    // Base matrix and stats are untouched by layers.
+    assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
+    assert_eq!(view.cell_libsize(), Some(&[3u64, 9][..]));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_invalid_layers_on_write() {
+    let path = temp_file("layers_bad");
+    let ok = [1u32, 1, 1, 1];
+    let short = [1u32, 1];
+    let nan = [1.0f32, f32::NAN, 1.0, 1.0];
+
+    let dup = write_tiny_with_layers(
+        &path,
+        &[
+            Layer {
+                name: "a",
+                values: LayerInput::U32(&ok),
+            },
+            Layer {
+                name: "a",
+                values: LayerInput::U32(&ok),
+            },
+        ],
+    );
+    assert!(
+        matches!(dup, Err(SharedCacheError::Format { .. })),
+        "duplicate name"
+    );
+
+    let len = write_tiny_with_layers(
+        &path,
+        &[Layer {
+            name: "a",
+            values: LayerInput::U32(&short),
+        }],
+    );
+    assert!(
+        matches!(len, Err(SharedCacheError::Format { .. })),
+        "length"
+    );
+
+    let non_finite = write_tiny_with_layers(
+        &path,
+        &[Layer {
+            name: "a",
+            values: LayerInput::F32(&nan),
+        }],
+    );
+    assert!(
+        matches!(non_finite, Err(SharedCacheError::Format { .. })),
+        "NaN"
+    );
+
+    let long_name = "x".repeat(33);
+    let name = write_tiny_with_layers(
+        &path,
+        &[Layer {
+            name: &long_name,
+            values: LayerInput::U32(&ok),
+        }],
+    );
+    assert!(
+        matches!(name, Err(SharedCacheError::Format { .. })),
+        "name length"
+    );
+
+    let empty = write_tiny_with_layers(
+        &path,
+        &[Layer {
+            name: "",
+            values: LayerInput::U32(&ok),
+        }],
+    );
+    assert!(
+        matches!(empty, Err(SharedCacheError::Format { .. })),
+        "empty name"
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_non_finite_layer_value_on_read() {
+    let path = temp_file("layer_nan_read");
+    let corrected = [0.5f32, 1.0, 1.5, 2.0];
+    write_tiny_with_layers(
+        &path,
+        &[Layer {
+            name: "ambient_corrected",
+            values: LayerInput::F32(&corrected),
+        }],
+    )
+    .expect("write");
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The layer is the last block: its payload ends at file end.
+    let len = bytes.len();
+    bytes[len - 4..].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("non-finite"), "unexpected: {message}");
         }
         other => panic!("expected Format error, got {other:?}"),
     }

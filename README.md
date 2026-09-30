@@ -34,6 +34,7 @@ use kira_shared_sc_cache::{
     // kira-organelle.bin
     SharedCacheWriteInput,
     Provenance, MatrixState, SourceFile, BlockKind,
+    Layer, LayerInput, LayerValues, LayerMeta, LayerDtype,
     write_shared_cache,
     mmap_shared_cache,
     read_shared_cache_owned,
@@ -121,6 +122,43 @@ fn write_cache_with_metadata(path: &Path) -> Result<(), Box<dyn std::error::Erro
         feature_ids: Some(&feature_ids),
         feature_types: Some(&feature_types),
         provenance: Some(&provenance),
+        ..Default::default()
+    })?;
+    Ok(())
+}
+```
+
+### Write with layers
+
+Layers share the sparsity pattern of the main matrix: one value per
+structural non-zero, in `row_idx` order. Zeros are allowed inside a layer.
+Use `u32` for UMI layers (`spliced`, `unspliced`, `ambiguous`) and `f32` for
+ambient-corrected counts.
+
+```rust
+use std::path::Path;
+use kira_shared_sc_cache::{Layer, LayerInput, SharedCacheWriteInput, write_shared_cache};
+
+fn write_cache_with_layers(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let genes = vec!["MT-ND1".to_string(), "ATP5F1A".to_string()];
+    let barcodes = vec!["CELL_A".to_string(), "CELL_B".to_string()];
+    let col_ptr = vec![0_u64, 1, 2];
+    let row_idx = vec![0_u32, 1_u32];
+    let values = vec![12_u32, 5_u32];
+    let spliced = vec![10_u32, 5_u32];
+    let unspliced = vec![2_u32, 0_u32];
+
+    write_shared_cache(path, &SharedCacheWriteInput {
+        genes: &genes,
+        barcodes: &barcodes,
+        col_ptr: &col_ptr,
+        row_idx: &row_idx,
+        values_u32: &values,
+        layers: &[
+            Layer { name: "spliced", values: LayerInput::U32(&spliced) },
+            Layer { name: "unspliced", values: LayerInput::U32(&unspliced) },
+        ],
+        ..Default::default()
     })?;
     Ok(())
 }
@@ -154,6 +192,14 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let gene_totals = cache.gene_totals();
     let gene_n_cells = cache.gene_n_cells();
     let detected_in_first_cell = cache.cell_n_detected(0);
+
+    // Layers (empty when none were written).
+    for meta in cache.layers() {
+        let _ = (&meta.name, meta.dtype);
+    }
+    if let Some(kira_shared_sc_cache::LayerValues::U32(unspliced)) = cache.layer("unspliced") {
+        let _ = unspliced;
+    }
 
     let _ = (n_genes, n_cells, genes, barcodes, col_ptr, row_idx, values);
     let _ = (feature_ids, feature_types, provenance);
