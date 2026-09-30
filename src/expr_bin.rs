@@ -15,7 +15,7 @@ use crate::bytes::{
     write_at, write_f32, write_u32, write_u64,
 };
 use crate::crc64::{Crc64Ecma, crc64_ecma};
-use crate::string_table::{encode_string_table, parse_string_table};
+use crate::string_table::{StringTableView, encode_string_table};
 
 const MAGIC: &[u8; 8] = b"KIRAMTX\0";
 /// Format version written by this crate.
@@ -256,8 +256,8 @@ pub struct ExprBinMmap {
     mode: ExprCacheMode,
     transform: ExprTransform,
     values_range: Range<usize>,
-    gene_names: Option<Vec<String>>,
-    sample_names: Option<Vec<String>>,
+    gene_names_table: Option<Range<usize>>,
+    sample_names_table: Option<Range<usize>>,
     data_crc64: Option<u64>,
 }
 
@@ -286,14 +286,18 @@ impl ExprBinMmap {
         self.transform
     }
 
-    /// Row names, if recorded.
-    pub fn gene_names(&self) -> Option<&[String]> {
-        self.gene_names.as_deref()
+    /// Row names, if recorded. Zero-copy view; `.to_vec()` for owned strings.
+    pub fn gene_names(&self) -> Option<StringTableView<'_>> {
+        self.gene_names_table
+            .as_ref()
+            .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
-    /// Column names, if recorded.
-    pub fn sample_names(&self) -> Option<&[String]> {
-        self.sample_names.as_deref()
+    /// Column names, if recorded, unique. Zero-copy view.
+    pub fn sample_names(&self) -> Option<StringTableView<'_>> {
+        self.sample_names_table
+            .as_ref()
+            .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
     /// Payload checksum verified on open; `None` for legacy version 1 files.
@@ -432,7 +436,7 @@ pub fn write_expr_bin_with_metadata(
             if names.len() != input.samples {
                 return Err(format_error(path, "sample_names length must equal samples"));
             }
-            validate_unique(path, names)?;
+            validate_unique(path, names.iter().map(String::as_str))?;
             Some(encode_string_table(names).map_err(|m| format_error(path, m))?)
         }
         None => None,
@@ -601,8 +605,8 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
         mode,
         transform: ExprTransform::UNKNOWN,
         values_range: HEADER_LEN_V1..expected_bytes,
-        gene_names: None,
-        sample_names: None,
+        gene_names_table: None,
+        sample_names_table: None,
         data_crc64: None,
     })
 }
@@ -708,19 +712,20 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
             return Ok(None);
         }
         let r = check_range(&mmap, offset, bytes, name).map_err(|m| format_error(path, m))?;
-        parse_string_table(&mmap[r], Some(count), name)
-            .map(Some)
-            .map_err(|m| format_error(path, m))
+        StringTableView::validate(&mmap[r.clone()], Some(count), name)
+            .map_err(|m| format_error(path, m))?;
+        Ok(Some(r))
     };
-    let gene_names = table(gene_names_offset, gene_names_bytes, genes, "gene_names")?;
-    let sample_names = table(
+    let gene_names_table = table(gene_names_offset, gene_names_bytes, genes, "gene_names")?;
+    let sample_names_table = table(
         sample_names_offset,
         sample_names_bytes,
         samples,
         "sample_names",
     )?;
-    if let Some(names) = &sample_names {
-        validate_unique(path, names)?;
+    if let Some(r) = &sample_names_table {
+        let names = StringTableView::from_validated(&mmap[r.clone()]);
+        validate_unique(path, names.iter())?;
     }
 
     Ok(ExprBinMmap {
@@ -731,8 +736,8 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
         mode,
         transform,
         values_range,
-        gene_names,
-        sample_names,
+        gene_names_table,
+        sample_names_table,
         data_crc64: Some(expected_data_crc),
     })
 }
@@ -747,10 +752,13 @@ fn validate_finite(path: &Path, values: &[f32]) -> Result<(), ExprBinError> {
 }
 
 /// Column names are join keys and must be unique.
-fn validate_unique(path: &Path, names: &[String]) -> Result<(), ExprBinError> {
+fn validate_unique<'a>(
+    path: &Path,
+    names: impl ExactSizeIterator<Item = &'a str>,
+) -> Result<(), ExprBinError> {
     let mut seen = std::collections::HashSet::with_capacity(names.len());
     for n in names {
-        if !seen.insert(n.as_str()) {
+        if !seen.insert(n) {
             return Err(format_error(
                 path,
                 format!("sample_names must be unique: duplicate {n:?}"),

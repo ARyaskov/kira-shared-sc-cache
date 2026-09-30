@@ -97,8 +97,11 @@ fn roundtrip_mmap() {
     assert_eq!(view.n_genes(), 3);
     assert_eq!(view.n_cells(), 2);
     assert_eq!(view.nnz(), 4);
-    assert_eq!(view.genes(), genes.as_slice());
-    assert_eq!(view.barcodes(), barcodes.as_slice());
+    assert_eq!(view.genes(), genes);
+    assert_eq!(view.barcodes(), barcodes);
+    assert_eq!(view.genes().len(), 3);
+    assert_eq!(&view.barcodes()[1], "C2");
+    assert_eq!(view.genes().iter().collect::<Vec<_>>(), ["G1", "G2", "G3"]);
     assert_eq!(view.col_ptr(), col_ptr.as_slice());
     assert_eq!(view.row_idx(), row_idx.as_slice());
     assert_eq!(view.values_u32(), values.as_slice());
@@ -629,8 +632,8 @@ fn roundtrip_feature_identity_and_provenance_blocks() {
     let (ids, types, prov) = write_tiny_with_blocks(&path);
 
     let view = mmap_shared_cache(&path).expect("mmap");
-    assert_eq!(view.feature_ids(), Some(ids.as_slice()));
-    assert_eq!(view.feature_types(), Some(types.as_slice()));
+    assert_eq!(view.feature_ids().map(|t| t.to_vec()), Some(ids));
+    assert_eq!(view.feature_types().map(|t| t.to_vec()), Some(types));
     assert_eq!(view.provenance(), Some(&prov));
     assert_eq!(view.nnz(), 4);
     assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
@@ -647,8 +650,8 @@ fn file_without_blocks_reports_absent_metadata() {
     let path = temp_file("no_blocks");
     write_tiny(&path);
     let view = mmap_shared_cache(&path).expect("mmap");
-    assert_eq!(view.feature_ids(), None);
-    assert_eq!(view.feature_types(), None);
+    assert!(view.feature_ids().is_none());
+    assert!(view.feature_types().is_none());
     assert_eq!(view.provenance(), None);
     // The summary-statistics blocks are always written.
     let bytes = std::fs::read(&path).unwrap();
@@ -1030,7 +1033,7 @@ fn duplicate_gene_symbols_are_allowed() {
         },
     )
     .expect("symbols are display names, duplicates are legal");
-    assert_eq!(mmap_shared_cache(&path).unwrap().genes(), genes.as_slice());
+    assert_eq!(mmap_shared_cache(&path).unwrap().genes(), genes);
     let _ = std::fs::remove_file(&path);
 }
 

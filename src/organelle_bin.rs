@@ -18,7 +18,7 @@ use crate::bytes::{
     section_slice, write_at, write_u16, write_u32, write_u64,
 };
 use crate::crc64::{Crc64Ecma, crc64_ecma};
-use crate::string_table::{encode_string_table, parse_string_table};
+use crate::string_table::{StringTableView, encode_string_table, parse_string_table};
 
 const HEADER_SIZE: usize = 256;
 const MAGIC: &[u8; 4] = b"KORG";
@@ -55,16 +55,16 @@ pub struct SharedCacheMmap {
     n_genes: usize,
     n_cells: usize,
     nnz: usize,
-    genes: Vec<String>,
-    barcodes: Vec<String>,
+    genes_table: Range<usize>,
+    barcodes_table: Range<usize>,
     data_crc64: Option<u64>,
     version_minor: u16,
     unknown_block_kinds: Vec<u32>,
     col_ptr_range: Range<usize>,
     row_idx_range: Range<usize>,
     values_u32_range: Range<usize>,
-    feature_ids: Option<Vec<String>>,
-    feature_types: Option<Vec<String>>,
+    feature_ids_table: Option<Range<usize>>,
+    feature_types_table: Option<Range<usize>>,
     provenance: Option<Provenance>,
     cell_libsize_range: Option<Range<usize>>,
     gene_totals_range: Option<Range<usize>>,
@@ -88,27 +88,32 @@ impl SharedCacheMmap {
         self.nnz
     }
 
-    /// Gene identifiers, one per row.
-    pub fn genes(&self) -> &[String] {
-        &self.genes
+    /// Gene display names, one per row. Zero-copy view into the mapping;
+    /// call `.to_vec()` for owned strings.
+    pub fn genes(&self) -> StringTableView<'_> {
+        StringTableView::from_validated(&self.mmap[self.genes_table.clone()])
     }
 
-    /// Cell barcodes, one per column.
-    pub fn barcodes(&self) -> &[String] {
-        &self.barcodes
+    /// Cell barcodes, one per column, unique. Zero-copy view.
+    pub fn barcodes(&self) -> StringTableView<'_> {
+        StringTableView::from_validated(&self.mmap[self.barcodes_table.clone()])
     }
 
     /// Stable feature identifiers (e.g. Ensembl gene IDs), one per row and
     /// unique. `None` when the producer did not record them.
-    pub fn feature_ids(&self) -> Option<&[String]> {
-        self.feature_ids.as_deref()
+    pub fn feature_ids(&self) -> Option<StringTableView<'_>> {
+        self.feature_ids_table
+            .as_ref()
+            .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
     /// 10x `feature_type` per row (e.g. `Gene Expression`,
     /// `Antibody Capture`). `None` when not recorded; consumers should then
     /// treat every row as a gene.
-    pub fn feature_types(&self) -> Option<&[String]> {
-        self.feature_types.as_deref()
+    pub fn feature_types(&self) -> Option<StringTableView<'_>> {
+        self.feature_types_table
+            .as_ref()
+            .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
     /// Provenance recorded by the producer, if any.
@@ -299,8 +304,8 @@ pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCa
         n_genes: mapped.n_genes as u64,
         n_cells: mapped.n_cells as u64,
         nnz: mapped.nnz as u64,
-        genes: mapped.genes,
-        barcodes: mapped.barcodes,
+        genes: mapped.genes().to_vec(),
+        barcodes: mapped.barcodes().to_vec(),
         col_ptr,
         row_idx,
         values_u32,
@@ -496,7 +501,7 @@ pub fn mmap_shared_cache_with(
         None
     };
 
-    let genes = parse_table(
+    let genes_table = validate_table(
         path,
         &mmap,
         layout.genes_table_offset,
@@ -504,7 +509,7 @@ pub fn mmap_shared_cache_with(
         Some(n_genes),
         "genes",
     )?;
-    let barcodes = parse_table(
+    let barcodes_table = validate_table(
         path,
         &mmap,
         layout.barcodes_table_offset,
@@ -513,7 +518,8 @@ pub fn mmap_shared_cache_with(
         "barcodes",
     )?;
     if options.validate_content {
-        validate_unique(path, &barcodes, "barcodes")?;
+        let barcodes = StringTableView::from_validated(&mmap[barcodes_table.clone()]);
+        validate_unique(path, barcodes.iter(), "barcodes")?;
     }
 
     let col_ptr_range = range(
@@ -574,16 +580,16 @@ pub fn mmap_shared_cache_with(
         n_genes,
         n_cells,
         nnz,
-        genes,
-        barcodes,
+        genes_table,
+        barcodes_table,
         data_crc64,
         version_minor: parsed.version_minor,
         unknown_block_kinds: blocks.unknown_block_kinds,
         col_ptr_range,
         row_idx_range,
         values_u32_range,
-        feature_ids: blocks.feature_ids,
-        feature_types: blocks.feature_types,
+        feature_ids_table: blocks.feature_ids_table,
+        feature_types_table: blocks.feature_types_table,
         provenance: blocks.provenance,
         cell_libsize_range: blocks.cell_libsize_range,
         gene_totals_range: blocks.gene_totals_range,
@@ -595,8 +601,8 @@ pub fn mmap_shared_cache_with(
 /// Decoded optional blocks.
 #[derive(Default)]
 struct DecodedBlocks {
-    feature_ids: Option<Vec<String>>,
-    feature_types: Option<Vec<String>>,
+    feature_ids_table: Option<Range<usize>>,
+    feature_types_table: Option<Range<usize>>,
     provenance: Option<Provenance>,
     cell_libsize_range: Option<Range<usize>>,
     gene_totals_range: Option<Range<usize>>,
@@ -664,15 +670,18 @@ fn decode_blocks(
         match kind {
             BlockKind::FeatureIds => {
                 expect_plain("FeatureIds")?;
-                let ids = table(Some(n_genes), "feature_ids")?;
+                let ids = StringTableView::validate(payload, Some(n_genes), "feature_ids")
+                    .map_err(|m| format_error(path, &m))?;
                 if stats.is_some() {
-                    validate_unique(path, &ids, "feature_ids")?;
+                    validate_unique(path, ids.iter(), "feature_ids")?;
                 }
-                out.feature_ids = Some(ids);
+                out.feature_ids_table = Some(r.clone());
             }
             BlockKind::FeatureTypes => {
                 expect_plain("FeatureTypes")?;
-                out.feature_types = Some(table(Some(n_genes), "feature_types")?);
+                StringTableView::validate(payload, Some(n_genes), "feature_types")
+                    .map_err(|m| format_error(path, &m))?;
+                out.feature_types_table = Some(r.clone());
             }
             BlockKind::Provenance => {
                 expect_plain("Provenance")?;
@@ -782,10 +791,14 @@ unsafe fn stats_slice<'a, T: crate::bytes::LeBytes>(
 
 /// Identifiers used as join keys (barcodes, feature IDs) must be unique.
 /// Gene symbols are display names and are deliberately not checked.
-fn validate_unique(path: &Path, values: &[String], field: &str) -> Result<(), SharedCacheError> {
+fn validate_unique<'a>(
+    path: &Path,
+    values: impl ExactSizeIterator<Item = &'a str>,
+    field: &str,
+) -> Result<(), SharedCacheError> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(values.len());
     for v in values {
-        if !seen.insert(v.as_str()) {
+        if !seen.insert(v) {
             return Err(format_error(
                 path,
                 &format!("{field} must be unique: duplicate {v:?}"),
@@ -816,7 +829,7 @@ fn build_blocks<'a>(
         if ids.len() != n_genes {
             return Err(format_error(path, "feature_ids length must equal n_genes"));
         }
-        validate_unique(path, ids, "feature_ids")?;
+        validate_unique(path, ids.iter().map(String::as_str), "feature_ids")?;
         blocks.push(PendingBlock {
             kind: BlockKind::FeatureIds,
             flags: 0,
@@ -937,7 +950,7 @@ pub fn write_shared_cache(
         nnz,
     )?;
 
-    validate_unique(path, input.barcodes, "barcodes")?;
+    validate_unique(path, input.barcodes.iter().map(String::as_str), "barcodes")?;
     let genes_table = encode_string_table(input.genes).map_err(|m| format_error(path, &m))?;
     let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
 
@@ -1295,16 +1308,20 @@ fn scan_csc(
     Ok(stats)
 }
 
-fn parse_table(
+/// Bounds-check and validate a string table once; returns its byte range so
+/// zero-copy views can be rebuilt from it later.
+fn validate_table(
     path: &Path,
     bytes: &[u8],
     offset: usize,
     table_bytes: usize,
     expected_count: Option<usize>,
     field_name: &str,
-) -> Result<Vec<String>, SharedCacheError> {
+) -> Result<Range<usize>, SharedCacheError> {
     let r = range(path, bytes, offset, table_bytes, field_name)?;
-    parse_string_table(&bytes[r], expected_count, field_name).map_err(|m| format_error(path, &m))
+    StringTableView::validate(&bytes[r.clone()], expected_count, field_name)
+        .map_err(|m| format_error(path, &m))?;
+    Ok(r)
 }
 
 fn range(

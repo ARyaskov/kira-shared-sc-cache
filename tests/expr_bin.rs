@@ -54,8 +54,8 @@ fn roundtrip_legacy_writer_keeps_unknown_mode() {
     assert_eq!(view.samples(), 3);
     assert_eq!(view.mode(), ExprCacheMode::Unknown);
     assert_eq!(view.transform(), ExprTransform::UNKNOWN);
-    assert_eq!(view.gene_names(), None);
-    assert_eq!(view.sample_names(), None);
+    assert!(view.gene_names().is_none());
+    assert!(view.sample_names().is_none());
     assert!(view.data_crc64().is_some());
     assert_eq!(view.values(), values.as_slice());
     assert_eq!(view.get(0, 0), 0.0);
@@ -104,8 +104,15 @@ fn roundtrip_with_transform_and_names() {
     assert_eq!(view.transform(), ExprTransform::LOG1P_CP10K);
     assert_eq!(view.transform().kind, ExprTransformKind::LogNormalized);
     assert_eq!(view.transform().log_base, LogBase::Natural);
-    assert_eq!(view.gene_names(), Some(gene_names.as_slice()));
-    assert_eq!(view.sample_names(), Some(sample_names.as_slice()));
+    assert_eq!(
+        view.gene_names().map(|t| t.to_vec()),
+        Some(gene_names.clone())
+    );
+    assert_eq!(
+        view.sample_names().map(|t| t.to_vec()),
+        Some(sample_names.clone())
+    );
+    assert_eq!(&view.sample_names().unwrap()[2], "S3");
     assert_eq!(view.values(), values.as_slice());
     assert_eq!(view.get(1, 1), 3.0);
 
@@ -122,8 +129,8 @@ fn roundtrip_with_transform_and_names() {
     )
     .expect("write");
     let view = mmap_expr_bin(&path).expect("mmap");
-    assert_eq!(view.gene_names(), None);
-    assert_eq!(view.sample_names(), Some(sample_names.as_slice()));
+    assert!(view.gene_names().is_none());
+    assert_eq!(view.sample_names().map(|t| t.to_vec()), Some(sample_names));
     let _ = std::fs::remove_file(&path);
 }
 

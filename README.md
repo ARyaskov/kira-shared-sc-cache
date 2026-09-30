@@ -12,7 +12,8 @@ This crate is intended for reuse across Kira tools (`kira-organelle`, `kira-mito
 ## Highlights
 
 - Deterministic binary layout and strict validation.
-- Memory-mapped readers for fast startup and low overhead.
+- Memory-mapped readers for fast startup and low overhead; gene and barcode tables are
+  zero-copy views (no per-entry allocation), with optional header-only and trusted opens.
 - Header and payload integrity checks (CRC-64/ECMA-182) for both formats.
 - Feature identity (Ensembl IDs, feature types), provenance, verified per-cell/per-gene
   statistics and named layers (spliced/unspliced, ambient-corrected) in `kira-organelle.bin`.
@@ -183,8 +184,11 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
     let n_genes = cache.n_genes();
     let n_cells = cache.n_cells();
+    // String tables are zero-copy views: index, iterate, or `.to_vec()`.
     let genes = cache.genes();
     let barcodes = cache.barcodes();
+    let first_gene: &str = &genes[0];
+    let owned_barcodes: Vec<String> = barcodes.to_vec();
     let col_ptr = cache.col_ptr();
     let row_idx = cache.row_idx();
     let values = cache.values_u32();
@@ -210,7 +214,7 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let _ = (n_genes, n_cells, genes, barcodes, col_ptr, row_idx, values);
-    let _ = (feature_ids, feature_types, provenance);
+    let _ = (first_gene, owned_barcodes, feature_ids, feature_types, provenance);
     let _ = (libsize, gene_totals, gene_n_cells, detected_in_first_cell);
     Ok(())
 }

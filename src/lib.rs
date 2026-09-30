@@ -5,7 +5,7 @@ pub mod crc64;
 pub mod expr_bin;
 pub mod naming;
 pub mod organelle_bin;
-pub(crate) mod string_table;
+pub mod string_table;
 
 pub use blocks::{
     BlockKind, Layer, LayerDtype, LayerInput, LayerMeta, LayerValues, MatrixState, Provenance,
@@ -22,3 +22,4 @@ pub use organelle_bin::{
     SharedCacheOwned, SharedCacheWriteInput, mmap_shared_cache, mmap_shared_cache_with,
     read_shared_cache_header, read_shared_cache_owned, validate_dimensions, write_shared_cache,
 };
+pub use string_table::StringTableView;
