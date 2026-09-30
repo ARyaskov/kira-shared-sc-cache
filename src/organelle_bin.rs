@@ -188,7 +188,13 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         // SAFETY: checked range and alignment invariants in validate_header/check_range.
         unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, nnz) }
     };
+    let values_u32 = {
+        let bytes = &mmap[values_u32_offset..values_u32_offset + values_bytes];
+        // SAFETY: checked range and alignment invariants in validate_header/check_range.
+        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, nnz) }
+    };
     validate_csc(path, col_ptr, row_idx, n_genes, nnz)?;
+    validate_values(path, values_u32)?;
 
     Ok(SharedCacheMmap {
         mmap,
@@ -218,6 +224,7 @@ pub fn write_shared_cache(
 
     let nnz = input.values_u32.len();
     validate_csc(path, input.col_ptr, input.row_idx, n_genes, nnz)?;
+    validate_values(path, input.values_u32)?;
 
     let genes_table = encode_string_table(path, input.genes)?;
     let barcodes_table = encode_string_table(path, input.barcodes)?;
@@ -393,6 +400,18 @@ fn validate_csc(
         }
     }
 
+    Ok(())
+}
+
+/// Canonical CSC stores only structural non-zeros: an explicit zero would
+/// inflate per-cell "detected genes" derived from `col_ptr` deltas.
+fn validate_values(path: &Path, values_u32: &[u32]) -> Result<(), SharedCacheError> {
+    if values_u32.contains(&0) {
+        return Err(format_error(
+            path,
+            "values_u32 must not contain explicit zeros",
+        ));
+    }
     Ok(())
 }
 

@@ -34,6 +34,13 @@ The file is composed of:
    - `col_ptr` (`u64[n_cells + 1]`)
    - `row_idx` (`u32[nnz]`)
    - `values_u32` (`u32[nnz]`)
+
+   Canonical CSC invariants (validated by writer and reader):
+   - `col_ptr[0] == 0`, `col_ptr` is non-decreasing, `col_ptr[n_cells] == nnz`
+   - `row_idx` is strictly increasing inside each column (no duplicates)
+   - every `row_idx < n_genes`
+   - every `values_u32 >= 1`: explicit zeros are forbidden, so `nnz` per
+     column equals the number of detected genes in that cell
 5. Optional blocks (reserved, zero in v1)
 
 All header offsets are absolute from file start. A zero-length section (for

@@ -247,3 +247,56 @@ fn roundtrip_zero_cells() {
 fn roundtrip_zero_genes_and_zero_cells() {
     roundtrip("zero_all", &[], &[], &[0]);
 }
+
+#[test]
+fn rejects_explicit_zero_value_on_write() {
+    let path = temp_file("zero_value_w");
+    let res = write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &["G1".to_string(), "G2".to_string()],
+            barcodes: &["C1".to_string()],
+            col_ptr: &[0, 2],
+            row_idx: &[0, 1],
+            values_u32: &[3, 0],
+        },
+    );
+    match res {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("explicit zeros"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+}
+
+#[test]
+fn rejects_explicit_zero_value_on_read() {
+    let path = temp_file("zero_value_r");
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+        },
+    )
+    .expect("write");
+
+    // values_u32 is the last section: zero its final entry in place.
+    let len = std::fs::metadata(&path).unwrap().len();
+    let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(len - 4)).unwrap();
+    f.write_all(&[0u8; 4]).unwrap();
+    drop(f);
+
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("explicit zeros"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
