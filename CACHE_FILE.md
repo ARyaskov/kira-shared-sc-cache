@@ -18,7 +18,7 @@ Goals:
 
 - Endianness: little-endian for all numeric fields
 - Float storage: none in v1 (raw counts only)
-- Versioning: `version_major.version_minor`, current format version is **1.1**
+- Versioning: `version_major.version_minor`, current format version is **1.2**
 - Section alignment: 64 bytes
 
 Readers MUST reject unsupported major versions and any minor version newer
@@ -28,9 +28,10 @@ than the one they implement. Minor versions are additive:
 | --- | --- |
 | 1.0 | initial layout; `data_crc64` is 0 and the payload is not checksummed |
 | 1.1 | `data_crc64` is mandatory and verified on read (see §4) |
+| 1.2 | optional block table after `values_u32` (see §5) |
 
-A 1.1 reader accepts 1.0 files as legacy input without payload verification;
-writers MUST emit 1.1.
+A 1.2 reader accepts 1.0 files as legacy input without payload verification and
+1.1 files without blocks; writers MUST emit 1.2.
 
 ### Atomic writes
 
@@ -56,7 +57,7 @@ The file is composed of:
    - every `row_idx < n_genes`
    - every `values_u32 >= 1`: explicit zeros are forbidden, so `nnz` per
      column equals the number of detected genes in that cell
-5. Optional blocks (reserved, zero in v1)
+5. Block table and block payloads (format 1.2+, may be absent; see §5)
 
 All header offsets are absolute from file start.
 
@@ -96,8 +97,8 @@ struct OrganelleHeaderV1 {
   u64 row_idx_offset;
   u64 values_u32_offset;
 
-  u64 n_blocks;          // 0 in v1
-  u64 blocks_offset;     // 0 in v1
+  u64 n_blocks;          // number of block table entries (0 = no table)
+  u64 blocks_offset;     // absolute offset of the block table, 0 iff n_blocks == 0
 
   u64 file_bytes;
   u64 header_crc64;      // CRC-64/ECMA-182 of the 256-byte header with this field zeroed
@@ -119,3 +120,67 @@ ASCII string `123456789` is `0x6C40DF5F0B497347`.
   sections in canonical order together with their zero padding. Readers of
   format 1.1 MUST verify it before trusting any section; a mismatch indicates a
   torn write or on-disk corruption and the file MUST be rejected.
+
+## 5. Optional blocks (format 1.2+)
+
+Blocks carry metadata that the base layout cannot express. They are optional
+for producers; a reader MUST treat an absent block as "not recorded", never as
+a default value.
+
+### 5.1 Block table
+
+When `n_blocks > 0`, `blocks_offset` is the end of `values_u32` rounded up to
+64 bytes and the table holds `n_blocks` entries of 64 bytes each:
+
+```c
+struct BlockEntry {
+  u32 kind;        // BlockKind, see 5.2
+  u32 flags;       // kind-specific, 0 unless stated otherwise
+  u64 offset;      // absolute payload offset, 64-byte aligned
+  u64 bytes;       // payload length
+  u8  name[32];    // UTF-8, NUL padded; empty unless the kind is named
+  u64 reserved;    // 0
+};
+```
+
+Payloads follow the table in table order, each starting at the previous
+end rounded up to 64 bytes; `file_bytes` is the end of the last payload. The
+reader recomputes these offsets from `bytes` and rejects any deviation, as for
+the base sections. `data_crc64` covers the table and every payload.
+
+Entries MUST be sorted by ascending `kind`; a kind MAY appear at most once.
+Readers MUST reject unknown kinds (the minor version is bumped whenever a
+kind is added).
+
+### 5.2 Block kinds
+
+| kind | name | payload | semantics |
+| --- | --- | --- | --- |
+| 1 | `FeatureIds` | string table, `n_genes` entries | stable feature identifiers (Ensembl gene IDs for 10x references); MUST be unique |
+| 2 | `FeatureTypes` | string table, `n_genes` entries | 10x `feature_type` per row, e.g. `Gene Expression`, `Antibody Capture`, `CRISPR Guide Capture` |
+| 3 | `Provenance` | string table, `2k` entries | `key, value` pairs, keys strictly ascending and unique |
+
+`genes` in the base layout remains the display name (typically the symbol).
+Symbols are not unique and mitochondrial prefixes are species-specific
+(`MT-` for human, `mt-` for mouse), so consumers SHOULD join on `FeatureIds`
+and pick gene sets by `Provenance.species`. When `FeatureTypes` is present,
+consumers MUST restrict per-cell totals and QC fractions to the feature type
+they analyse instead of summing across modalities.
+
+### 5.3 Provenance keys
+
+| key | value |
+| --- | --- |
+| `producer` | tool name, e.g. `kira-organelle` |
+| `producer_version` | tool version |
+| `sample_id` | sample / library identifier (e.g. GEO GSM) |
+| `species` | e.g. `Homo sapiens`, `Mus musculus` |
+| `genome_build` | reference / annotation, e.g. `GRCh38-2020-A` |
+| `chemistry` | e.g. `10x 3' v3`, `10x 5' v2`, `snRNA-seq` |
+| `matrix_state` | `raw` (all droplets) or `filtered` (called cells); absent = unknown |
+| `source.<i>.name` | source file name, `i` contiguous from 0 |
+| `source.<i>.bytes` | source file size, decimal |
+| `source.<i>.crc64` | CRC-64/ECMA-182 of the source file, 16 lowercase hex digits |
+
+Other keys are producer-defined and MUST NOT start with `source.` or collide
+with the keys above.

@@ -33,6 +33,7 @@ use kira_shared_sc_cache::{
 
     // kira-organelle.bin
     SharedCacheWriteInput,
+    Provenance, MatrixState, SourceFile, BlockKind,
     write_shared_cache,
     mmap_shared_cache,
     read_shared_cache_owned,
@@ -70,9 +71,57 @@ fn write_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         col_ptr: &col_ptr,
         row_idx: &row_idx,
         values_u32: &values,
+        ..Default::default()
     };
 
     write_shared_cache(path, &input)?;
+    Ok(())
+}
+```
+
+### Write with feature identity and provenance
+
+Gene symbols are neither unique nor species-neutral, and 10x matrices may mix
+RNA with antibody or CRISPR features. Record stable IDs, feature types and
+the provenance of the matrix so downstream QC can pick the right thresholds:
+
+```rust
+use std::path::Path;
+use kira_shared_sc_cache::{
+    MatrixState, Provenance, SharedCacheWriteInput, SourceFile, write_shared_cache,
+};
+
+fn write_cache_with_metadata(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let genes = vec!["MT-ND1".to_string(), "CD3E".to_string()];
+    let feature_ids = vec!["ENSG00000198888".to_string(), "ENSG00000198851".to_string()];
+    let feature_types = vec!["Gene Expression".to_string(), "Antibody Capture".to_string()];
+    let barcodes = vec!["CELL_A".to_string(), "CELL_B".to_string()];
+    let col_ptr = vec![0_u64, 1, 2];
+    let row_idx = vec![0_u32, 1_u32];
+    let values = vec![12_u32, 5_u32];
+
+    let provenance = Provenance {
+        producer: Some("kira-organelle".into()),
+        producer_version: Some(env!("CARGO_PKG_VERSION").into()),
+        sample_id: Some("GSM123".into()),
+        species: Some("Homo sapiens".into()),
+        genome_build: Some("GRCh38-2020-A".into()),
+        chemistry: Some("10x 3' v3".into()),
+        matrix_state: MatrixState::Filtered,
+        sources: vec![SourceFile { name: "matrix.mtx.gz".into(), bytes: 1234, crc64: 0xabcd }],
+        ..Default::default()
+    };
+
+    write_shared_cache(path, &SharedCacheWriteInput {
+        genes: &genes,
+        barcodes: &barcodes,
+        col_ptr: &col_ptr,
+        row_idx: &row_idx,
+        values_u32: &values,
+        feature_ids: Some(&feature_ids),
+        feature_types: Some(&feature_types),
+        provenance: Some(&provenance),
+    })?;
     Ok(())
 }
 ```
@@ -94,7 +143,13 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let row_idx = cache.row_idx();
     let values = cache.values_u32();
 
+    // Optional blocks (None when the producer did not record them).
+    let feature_ids = cache.feature_ids();
+    let feature_types = cache.feature_types();
+    let provenance = cache.provenance();
+
     let _ = (n_genes, n_cells, genes, barcodes, col_ptr, row_idx, values);
+    let _ = (feature_ids, feature_types, provenance);
     Ok(())
 }
 ```

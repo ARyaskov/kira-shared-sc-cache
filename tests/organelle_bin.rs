@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kira_shared_sc_cache::{
-    SHARED_CACHE_BASENAME, SharedCacheError, SharedCacheWriteInput, crc64_ecma, mmap_shared_cache,
-    read_shared_cache_owned, resolve_shared_cache_filename, validate_dimensions,
-    write_shared_cache,
+    MatrixState, Provenance, SHARED_CACHE_BASENAME, SharedCacheError, SharedCacheWriteInput,
+    SourceFile, crc64_ecma, mmap_shared_cache, read_shared_cache_owned,
+    resolve_shared_cache_filename, validate_dimensions, write_shared_cache,
 };
 
 const HEADER_SIZE: usize = 256;
@@ -33,6 +33,7 @@ fn write_tiny(path: &std::path::Path) {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -71,6 +72,7 @@ fn roundtrip_mmap() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -98,6 +100,7 @@ fn roundtrip_owned() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -125,6 +128,7 @@ fn validate_dimensions_returns_expected() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -145,6 +149,7 @@ fn rejects_col_ptr_length_mismatch_on_write() {
             col_ptr: &[0, 0],
             row_idx: &[],
             values_u32: &[],
+            ..Default::default()
         },
     );
     assert!(matches!(res, Err(SharedCacheError::Format { .. })));
@@ -162,6 +167,7 @@ fn rejects_unsorted_rows_in_column() {
             // Rows must be strictly increasing inside a column.
             row_idx: &[1, 0, 2],
             values_u32: &[1, 2, 3],
+            ..Default::default()
         },
     );
     assert!(matches!(res, Err(SharedCacheError::Format { .. })));
@@ -196,6 +202,7 @@ fn rejects_corrupted_header_crc() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -244,6 +251,7 @@ fn roundtrip(label: &str, genes: &[String], barcodes: &[String], col_ptr: &[u64]
             col_ptr,
             row_idx: &[],
             values_u32: &[],
+            ..Default::default()
         },
     )
     .expect("write");
@@ -286,6 +294,7 @@ fn rejects_explicit_zero_value_on_write() {
             col_ptr: &[0, 2],
             row_idx: &[0, 1],
             values_u32: &[3, 0],
+            ..Default::default()
         },
     );
     match res {
@@ -308,6 +317,7 @@ fn rejects_explicit_zero_value_on_read() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -341,6 +351,7 @@ fn rejects_overlapping_sections_with_valid_header_crc() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     )
     .expect("write");
@@ -434,7 +445,7 @@ fn rejects_future_minor_version() {
     write_tiny(&path);
 
     let mut bytes = std::fs::read(&path).unwrap();
-    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    bytes[6..8].copy_from_slice(&3u16.to_le_bytes());
     resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
 
@@ -470,6 +481,7 @@ fn write_leaves_no_temp_file_and_replaces_existing_cache() {
             col_ptr: &[0, 0],
             row_idx: &[],
             values_u32: &[],
+            ..Default::default()
         },
     )
     .expect("overwrite");
@@ -506,8 +518,205 @@ fn write_into_missing_directory_fails_without_side_effects() {
             col_ptr: &col_ptr,
             row_idx: &row_idx,
             values_u32: &values,
+            ..Default::default()
         },
     );
     assert!(matches!(res, Err(SharedCacheError::Io { .. })));
     assert!(!dir.exists());
+}
+
+fn sample_provenance() -> Provenance {
+    Provenance {
+        producer: Some("kira-organelle".into()),
+        producer_version: Some("0.3.0".into()),
+        sample_id: Some("GSM123".into()),
+        species: Some("Homo sapiens".into()),
+        genome_build: Some("GRCh38-2020-A".into()),
+        chemistry: Some("10x 3' v3".into()),
+        matrix_state: MatrixState::Filtered,
+        sources: vec![SourceFile {
+            name: "matrix.mtx.gz".into(),
+            bytes: 12345,
+            crc64: 0x0123_4567_89ab_cdef,
+        }],
+        extra: [("tissue".to_string(), "PBMC".to_string())]
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Write the tiny matrix with every optional block populated.
+fn write_tiny_with_blocks(path: &std::path::Path) -> (Vec<String>, Vec<String>, Provenance) {
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    let ids = vec![
+        "ENSG00000198888".to_string(),
+        "ENSG00000152234".to_string(),
+        "ENSG00000000003".to_string(),
+    ];
+    let types = vec![
+        "Gene Expression".to_string(),
+        "Gene Expression".to_string(),
+        "Antibody Capture".to_string(),
+    ];
+    let prov = sample_provenance();
+    write_shared_cache(
+        path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+            feature_ids: Some(&ids),
+            feature_types: Some(&types),
+            provenance: Some(&prov),
+        },
+    )
+    .expect("write");
+    (ids, types, prov)
+}
+
+#[test]
+fn roundtrip_feature_identity_and_provenance_blocks() {
+    let path = temp_file("blocks_rt");
+    let (ids, types, prov) = write_tiny_with_blocks(&path);
+
+    let view = mmap_shared_cache(&path).expect("mmap");
+    assert_eq!(view.feature_ids(), Some(ids.as_slice()));
+    assert_eq!(view.feature_types(), Some(types.as_slice()));
+    assert_eq!(view.provenance(), Some(&prov));
+    assert_eq!(view.nnz(), 4);
+    assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
+
+    // Header advertises three blocks and the format minor 2.
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()), 2);
+    assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 3);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn file_without_blocks_reports_absent_metadata() {
+    let path = temp_file("no_blocks");
+    write_tiny(&path);
+    let view = mmap_shared_cache(&path).expect("mmap");
+    assert_eq!(view.feature_ids(), None);
+    assert_eq!(view.feature_types(), None);
+    assert_eq!(view.provenance(), None);
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(bytes[104..112].try_into().unwrap()), 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn accepts_format_1_1_file_without_block_table() {
+    let path = temp_file("legacy_1_1");
+    write_tiny(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    let view = mmap_shared_cache(&path).expect("1.1 must still open");
+    assert_eq!(view.provenance(), None);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_block_table_in_format_1_1_header() {
+    let path = temp_file("blocks_in_1_1");
+    write_tiny_with_blocks(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("n_blocks"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_duplicate_feature_ids_on_write() {
+    let path = temp_file("dup_ids");
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    let ids = vec!["A".to_string(), "B".to_string(), "A".to_string()];
+    let res = write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+            feature_ids: Some(&ids),
+            ..Default::default()
+        },
+    );
+    match res {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("unique"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_feature_types_length_mismatch_on_write() {
+    let path = temp_file("types_len");
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    let types = vec!["Gene Expression".to_string()];
+    let res = write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+            feature_types: Some(&types),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(res, Err(SharedCacheError::Format { .. })));
+}
+
+#[test]
+fn rejects_unsorted_or_unknown_block_kinds() {
+    let path = temp_file("bad_kinds");
+    write_tiny_with_blocks(&path);
+    let original = std::fs::read(&path).unwrap();
+    let table = u64::from_le_bytes(original[104..112].try_into().unwrap()) as usize;
+
+    // Duplicate kind: first entry (FeatureIds=1) relabelled as FeatureTypes=2.
+    let mut bytes = original.clone();
+    bytes[table..table + 4].copy_from_slice(&2u32.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("ascending"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+
+    // Unknown kind.
+    let mut bytes = original.clone();
+    bytes[table..table + 4].copy_from_slice(&99u32.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(
+                message.contains("unknown block kind"),
+                "unexpected: {message}"
+            );
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
 }

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufWriter;
 use std::ops::Range;
@@ -6,6 +8,7 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use thiserror::Error;
 
+use crate::blocks::{BLOCK_ENTRY_SIZE, BLOCK_NAME_MAX, BlockEntry, BlockKind, Provenance};
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, aligned_end, check_range, le_bytes, read_u16, read_u32, read_u64,
     section_slice, write_at, write_u16, write_u32, write_u64,
@@ -16,9 +19,12 @@ use crate::string_table::{encode_string_table, parse_string_table};
 const HEADER_SIZE: usize = 256;
 const MAGIC: &[u8; 4] = b"KORG";
 const VERSION_MAJOR: u16 = 1;
-/// Format minor version written by this crate. Minor 1 adds a mandatory
-/// payload checksum (`data_crc64`); minor 0 files are read as legacy.
-const VERSION_MINOR: u16 = 1;
+/// Format minor version written by this crate.
+///
+/// - 1.0: base layout, no payload checksum (read as legacy)
+/// - 1.1: mandatory `data_crc64`
+/// - 1.2: optional block table (feature identity, provenance, ...)
+const VERSION_MINOR: u16 = 2;
 const ENDIAN_TAG: u32 = 0x1234_5678;
 
 const WRITE_BUF: usize = 1 << 20;
@@ -51,6 +57,9 @@ pub struct SharedCacheMmap {
     col_ptr_range: Range<usize>,
     row_idx_range: Range<usize>,
     values_u32_range: Range<usize>,
+    feature_ids: Option<Vec<String>>,
+    feature_types: Option<Vec<String>>,
+    provenance: Option<Provenance>,
 }
 
 impl SharedCacheMmap {
@@ -77,6 +86,24 @@ impl SharedCacheMmap {
     /// Cell barcodes, one per column.
     pub fn barcodes(&self) -> &[String] {
         &self.barcodes
+    }
+
+    /// Stable feature identifiers (e.g. Ensembl gene IDs), one per row and
+    /// unique. `None` when the producer did not record them.
+    pub fn feature_ids(&self) -> Option<&[String]> {
+        self.feature_ids.as_deref()
+    }
+
+    /// 10x `feature_type` per row (e.g. `Gene Expression`,
+    /// `Antibody Capture`). `None` when not recorded; consumers should then
+    /// treat every row as a gene.
+    pub fn feature_types(&self) -> Option<&[String]> {
+        self.feature_types.as_deref()
+    }
+
+    /// Provenance recorded by the producer, if any.
+    pub fn provenance(&self) -> Option<&Provenance> {
+        self.provenance.as_ref()
     }
 
     /// CRC-64/ECMA-182 of the payload (`header_size..file_bytes`), verified
@@ -120,12 +147,23 @@ pub struct SharedCacheOwned {
     pub values_u32: Vec<u32>,
 }
 
+/// Input for [`write_shared_cache`]. Optional metadata defaults to absent, so
+/// callers can use `..Default::default()`.
+#[derive(Debug, Default)]
 pub struct SharedCacheWriteInput<'a> {
+    /// Gene symbols (or the best available display name), one per row.
     pub genes: &'a [String],
+    /// Cell barcodes, one per column.
     pub barcodes: &'a [String],
     pub col_ptr: &'a [u64],
     pub row_idx: &'a [u32],
     pub values_u32: &'a [u32],
+    /// Stable feature identifiers, one per row, unique (block `FeatureIds`).
+    pub feature_ids: Option<&'a [String]>,
+    /// 10x `feature_type` per row (block `FeatureTypes`).
+    pub feature_types: Option<&'a [String]>,
+    /// Producer / sample provenance (block `Provenance`).
+    pub provenance: Option<&'a Provenance>,
 }
 
 pub fn validate_dimensions(path: &Path) -> Result<(u64, u64), SharedCacheError> {
@@ -185,7 +223,49 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     let row_idx_offset = read_u64(header, 80) as usize;
     let values_u32_offset = read_u64(header, 88) as usize;
 
-    let layout = canonical_layout(path, n_cells, nnz, genes_table_bytes, barcodes_table_bytes)?;
+    let n_blocks = read_u64(header, 96) as usize;
+    let blocks_offset = read_u64(header, 104) as usize;
+
+    // The block table sits right after values_u32; its entries are needed to
+    // finish the layout, so validate it before anything else past the header.
+    let base = canonical_layout(
+        path,
+        n_cells,
+        nnz,
+        genes_table_bytes,
+        barcodes_table_bytes,
+        &[],
+    )?;
+    let mut entries: Vec<BlockEntry> = Vec::with_capacity(n_blocks);
+    if n_blocks > 0 {
+        let expected_table_offset = aligned_end(base.values_u32_offset, base.values_u32_bytes)
+            .ok_or_else(|| format_error(path, "section layout overflows usize"))?;
+        if blocks_offset != expected_table_offset {
+            return Err(format_error(
+                path,
+                &format!(
+                    "blocks_offset {blocks_offset} violates canonical layout (expected {expected_table_offset})"
+                ),
+            ));
+        }
+        let table_bytes = n_blocks
+            .checked_mul(BLOCK_ENTRY_SIZE)
+            .ok_or_else(|| format_error(path, "block table size overflows usize"))?;
+        let table_range = range(path, &mmap, blocks_offset, table_bytes, "block table")?;
+        for entry in mmap[table_range].chunks_exact(BLOCK_ENTRY_SIZE) {
+            entries.push(BlockEntry::decode(entry).map_err(|m| format_error(path, &m))?);
+        }
+    }
+    let block_sizes: Vec<usize> = entries.iter().map(|e| e.bytes as usize).collect();
+    let layout = canonical_layout(
+        path,
+        n_cells,
+        nnz,
+        genes_table_bytes,
+        barcodes_table_bytes,
+        &block_sizes,
+    )?;
+
     let declared = [
         ("genes_table", genes_table_offset, layout.genes_table_offset),
         (
@@ -202,6 +282,17 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
             return Err(format_error(
                 path,
                 &format!("{name} offset {actual} violates canonical layout (expected {expected})"),
+            ));
+        }
+    }
+    for (i, (entry, expected)) in entries.iter().zip(&layout.blocks).enumerate() {
+        if entry.offset as usize != expected.start {
+            return Err(format_error(
+                path,
+                &format!(
+                    "block {i} offset {} violates canonical layout (expected {})",
+                    entry.offset, expected.start
+                ),
             ));
         }
     }
@@ -271,6 +362,8 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     validate_csc(path, col_ptr, row_idx, n_genes, nnz)?;
     validate_values(path, values_u32)?;
 
+    let blocks = decode_blocks(path, &mmap, &entries, &layout.blocks, n_genes)?;
+
     Ok(SharedCacheMmap {
         mmap,
         n_genes,
@@ -282,7 +375,152 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         col_ptr_range,
         row_idx_range,
         values_u32_range,
+        feature_ids: blocks.feature_ids,
+        feature_types: blocks.feature_types,
+        provenance: blocks.provenance,
     })
+}
+
+/// Decoded optional blocks.
+#[derive(Default)]
+struct DecodedBlocks {
+    feature_ids: Option<Vec<String>>,
+    feature_types: Option<Vec<String>>,
+    provenance: Option<Provenance>,
+}
+
+/// Validate the block table and decode every block.
+///
+/// Entries must be sorted by ascending kind; a kind may appear once.
+fn decode_blocks(
+    path: &Path,
+    mmap: &Mmap,
+    entries: &[BlockEntry],
+    ranges: &[Range<usize>],
+    n_genes: usize,
+) -> Result<DecodedBlocks, SharedCacheError> {
+    let mut out = DecodedBlocks::default();
+    let mut prev_kind: Option<u32> = None;
+    for (entry, r) in entries.iter().zip(ranges) {
+        let kind = BlockKind::from_u32(entry.kind)
+            .ok_or_else(|| format_error(path, &format!("unknown block kind {}", entry.kind)))?;
+        if let Some(prev) = prev_kind
+            && entry.kind <= prev
+        {
+            return Err(format_error(
+                path,
+                "block table must be sorted by ascending kind without duplicates",
+            ));
+        }
+        prev_kind = Some(entry.kind);
+
+        let payload = &mmap[r.clone()];
+        let table = |expected: Option<usize>, name: &str| {
+            parse_string_table(payload, expected, name).map_err(|m| format_error(path, &m))
+        };
+        let expect_plain = |name: &str| -> Result<(), SharedCacheError> {
+            if entry.flags != 0 || !entry.name.is_empty() {
+                return Err(format_error(
+                    path,
+                    &format!("{name} block must have flags=0 and an empty name"),
+                ));
+            }
+            Ok(())
+        };
+        match kind {
+            BlockKind::FeatureIds => {
+                expect_plain("FeatureIds")?;
+                let ids = table(Some(n_genes), "feature_ids")?;
+                validate_unique(path, &ids, "feature_ids")?;
+                out.feature_ids = Some(ids);
+            }
+            BlockKind::FeatureTypes => {
+                expect_plain("FeatureTypes")?;
+                out.feature_types = Some(table(Some(n_genes), "feature_types")?);
+            }
+            BlockKind::Provenance => {
+                expect_plain("Provenance")?;
+                let pairs = table(None, "provenance")?;
+                out.provenance =
+                    Some(Provenance::from_pairs(&pairs).map_err(|m| format_error(path, &m))?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Identifiers used as join keys must be unique.
+fn validate_unique(path: &Path, values: &[String], field: &str) -> Result<(), SharedCacheError> {
+    let mut seen: HashSet<&str> = HashSet::with_capacity(values.len());
+    for v in values {
+        if !seen.insert(v.as_str()) {
+            return Err(format_error(
+                path,
+                &format!("{field} must be unique: duplicate {v:?}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A block ready to be written: table entry fields plus its payload.
+struct PendingBlock<'a> {
+    kind: BlockKind,
+    flags: u32,
+    name: &'a str,
+    payload: Cow<'a, [u8]>,
+}
+
+/// Assemble the optional blocks in canonical (ascending kind) order.
+fn build_blocks<'a>(
+    path: &Path,
+    input: &SharedCacheWriteInput<'a>,
+) -> Result<Vec<PendingBlock<'a>>, SharedCacheError> {
+    let n_genes = input.genes.len();
+    let mut blocks = Vec::new();
+
+    if let Some(ids) = input.feature_ids {
+        if ids.len() != n_genes {
+            return Err(format_error(path, "feature_ids length must equal n_genes"));
+        }
+        validate_unique(path, ids, "feature_ids")?;
+        blocks.push(PendingBlock {
+            kind: BlockKind::FeatureIds,
+            flags: 0,
+            name: "",
+            payload: Cow::Owned(encode_string_table(ids).map_err(|m| format_error(path, &m))?),
+        });
+    }
+    if let Some(types) = input.feature_types {
+        if types.len() != n_genes {
+            return Err(format_error(
+                path,
+                "feature_types length must equal n_genes",
+            ));
+        }
+        blocks.push(PendingBlock {
+            kind: BlockKind::FeatureTypes,
+            flags: 0,
+            name: "",
+            payload: Cow::Owned(encode_string_table(types).map_err(|m| format_error(path, &m))?),
+        });
+    }
+    if let Some(prov) = input.provenance {
+        let pairs = prov.to_pairs().map_err(|m| format_error(path, &m))?;
+        blocks.push(PendingBlock {
+            kind: BlockKind::Provenance,
+            flags: 0,
+            name: "",
+            payload: Cow::Owned(encode_string_table(&pairs).map_err(|m| format_error(path, &m))?),
+        });
+    }
+
+    for b in &blocks {
+        if b.name.len() > BLOCK_NAME_MAX {
+            return Err(format_error(path, "block name exceeds 32 bytes"));
+        }
+    }
+    Ok(blocks)
 }
 
 pub fn write_shared_cache(
@@ -305,7 +543,16 @@ pub fn write_shared_cache(
     let genes_table = encode_string_table(input.genes).map_err(|m| format_error(path, &m))?;
     let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
 
-    let layout = canonical_layout(path, n_cells, nnz, genes_table.len(), barcodes_table.len())?;
+    let blocks = build_blocks(path, input)?;
+    let block_sizes: Vec<usize> = blocks.iter().map(|b| b.payload.len()).collect();
+    let layout = canonical_layout(
+        path,
+        n_cells,
+        nnz,
+        genes_table.len(),
+        barcodes_table.len(),
+        &block_sizes,
+    )?;
 
     let tmp_path = temp_sibling_path(path)?;
     let result = write_cache_file(
@@ -314,6 +561,7 @@ pub fn write_shared_cache(
         input,
         &genes_table,
         &barcodes_table,
+        &blocks,
         &layout,
     )
     .and_then(|()| {
@@ -369,6 +617,7 @@ fn write_cache_file(
     input: &SharedCacheWriteInput<'_>,
     genes_table: &[u8],
     barcodes_table: &[u8],
+    blocks: &[PendingBlock<'_>],
     layout: &SectionLayout,
 ) -> Result<(), SharedCacheError> {
     let io = |source| SharedCacheError::Io {
@@ -381,14 +630,32 @@ fn write_cache_file(
     let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
     let mut hasher = Crc64Ecma::new();
 
+    let mut block_table = Vec::with_capacity(blocks.len() * BLOCK_ENTRY_SIZE);
+    for (b, r) in blocks.iter().zip(&layout.blocks) {
+        let entry = BlockEntry {
+            kind: b.kind as u32,
+            flags: b.flags,
+            offset: r.start as u64,
+            bytes: b.payload.len() as u64,
+            name: b.name.to_string(),
+        };
+        block_table.extend_from_slice(&entry.encode());
+    }
+
     let mut cursor = HEADER_SIZE;
-    let sections: [(usize, &[u8]); 5] = [
+    let mut sections: Vec<(usize, &[u8])> = vec![
         (layout.genes_table_offset, genes_table),
         (layout.barcodes_table_offset, barcodes_table),
         (layout.col_ptr_offset, le_bytes(input.col_ptr)),
         (layout.row_idx_offset, le_bytes(input.row_idx)),
         (layout.values_u32_offset, le_bytes(input.values_u32)),
     ];
+    if !blocks.is_empty() {
+        sections.push((layout.blocks_table_offset, &block_table));
+        for (b, r) in blocks.iter().zip(&layout.blocks) {
+            sections.push((r.start, &b.payload));
+        }
+    }
     for (offset, bytes) in sections {
         debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
         hasher.update(&ZERO_PAD[..offset - cursor]);
@@ -415,8 +682,8 @@ fn write_cache_file(
     write_u64(&mut header, 72, layout.col_ptr_offset as u64);
     write_u64(&mut header, 80, layout.row_idx_offset as u64);
     write_u64(&mut header, 88, layout.values_u32_offset as u64);
-    write_u64(&mut header, 96, 0);
-    write_u64(&mut header, 104, 0);
+    write_u64(&mut header, 96, blocks.len() as u64);
+    write_u64(&mut header, 104, layout.blocks_table_offset as u64);
     write_u64(&mut header, 112, layout.file_bytes as u64);
     write_u64(&mut header, 128, data_crc64);
     let header_crc64 = crc64_ecma(&header);
@@ -453,10 +720,16 @@ fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), Sh
 
     let n_blocks = read_u64(header, 96);
     let blocks_offset = read_u64(header, 104);
-    if n_blocks != 0 || blocks_offset != 0 {
+    if version_minor < 2 && (n_blocks != 0 || blocks_offset != 0) {
         return Err(format_error(
             path,
-            "v1 requires n_blocks=0 and blocks_offset=0",
+            "format 1.0/1.1 requires n_blocks=0 and blocks_offset=0",
+        ));
+    }
+    if (n_blocks == 0) != (blocks_offset == 0) {
+        return Err(format_error(
+            path,
+            "n_blocks and blocks_offset must be both zero or both non-zero",
         ));
     }
     if version_minor == 0 && read_u64(header, 128) != 0 {
@@ -490,6 +763,10 @@ struct SectionLayout {
     row_idx_bytes: usize,
     values_u32_offset: usize,
     values_u32_bytes: usize,
+    /// Offset of the block table, 0 when there are no blocks.
+    blocks_table_offset: usize,
+    /// Payload range of every block, in table order.
+    blocks: Vec<Range<usize>>,
     file_bytes: usize,
 }
 
@@ -499,6 +776,7 @@ fn canonical_layout(
     nnz: usize,
     genes_table_bytes: usize,
     barcodes_table_bytes: usize,
+    block_sizes: &[usize],
 ) -> Result<SectionLayout, SharedCacheError> {
     let overflow = || format_error(path, "section layout overflows usize");
     let next = |offset: usize, len: usize| aligned_end(offset, len).ok_or_else(overflow);
@@ -515,9 +793,27 @@ fn canonical_layout(
     let col_ptr_offset = next(barcodes_table_offset, barcodes_table_bytes)?;
     let row_idx_offset = next(col_ptr_offset, col_ptr_bytes)?;
     let values_u32_offset = next(row_idx_offset, row_idx_bytes)?;
-    let file_bytes = values_u32_offset
+    let mut file_bytes = values_u32_offset
         .checked_add(values_u32_bytes)
         .ok_or_else(overflow)?;
+
+    let mut blocks_table_offset = 0;
+    let mut blocks = Vec::with_capacity(block_sizes.len());
+    if !block_sizes.is_empty() {
+        blocks_table_offset = next(values_u32_offset, values_u32_bytes)?;
+        let table_bytes = block_sizes
+            .len()
+            .checked_mul(BLOCK_ENTRY_SIZE)
+            .ok_or_else(overflow)?;
+        let mut cursor = (blocks_table_offset, table_bytes);
+        for &size in block_sizes {
+            let start = next(cursor.0, cursor.1)?;
+            let end = start.checked_add(size).ok_or_else(overflow)?;
+            blocks.push(start..end);
+            cursor = (start, size);
+        }
+        file_bytes = cursor.0.checked_add(cursor.1).ok_or_else(overflow)?;
+    }
 
     Ok(SectionLayout {
         genes_table_offset,
@@ -528,6 +824,8 @@ fn canonical_layout(
         row_idx_bytes,
         values_u32_offset,
         values_u32_bytes,
+        blocks_table_offset,
+        blocks,
         file_bytes,
     })
 }
