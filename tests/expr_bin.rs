@@ -2,8 +2,9 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
+use common::TempPath;
 
 use kira_shared_sc_cache::{
     ExprBinError, ExprBinWriteInput, ExprCacheMode, ExprTransform, ExprTransformKind, LogBase,
@@ -13,12 +14,8 @@ use kira_shared_sc_cache::{
 
 const HEADER_V2: usize = 128;
 
-fn temp_file(label: &str) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("kira_shared_expr_{label}_{ts}.bin"))
+fn temp_file(label: &str) -> TempPath {
+    TempPath::file("kira_shared_expr", label)
 }
 
 /// Recompute data_crc64 and header_crc64 after patching a v2 file in place.
@@ -60,7 +57,6 @@ fn roundtrip_legacy_writer_keeps_unknown_mode() {
     assert_eq!(view.values(), values.as_slice());
     assert_eq!(view.get(0, 0), 0.0);
     assert_eq!(view.get(1, 2), 2.5);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -76,7 +72,6 @@ fn roundtrip_each_mode() {
         let view = mmap_expr_bin(&path).expect("mmap");
         assert_eq!(view.mode(), mode);
         assert_eq!(view.values(), values.as_slice());
-        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -131,7 +126,6 @@ fn roundtrip_with_transform_and_names() {
     let view = mmap_expr_bin(&path).expect("mmap");
     assert!(view.gene_names().is_none());
     assert_eq!(view.sample_names().map(|t| t.to_vec()), Some(sample_names));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -145,7 +139,6 @@ fn reads_legacy_version_1_file() {
     assert_eq!(view.transform(), ExprTransform::UNKNOWN);
     assert_eq!(view.data_crc64(), None);
     assert_eq!(view.values(), &values);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -348,5 +341,4 @@ fn corrupted_payload_and_header_are_rejected() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }

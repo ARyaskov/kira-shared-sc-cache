@@ -2,8 +2,9 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
+use common::TempPath;
 
 use kira_shared_sc_cache::{
     AccessPattern, Layer, LayerDtype, LayerInput, LayerValues, MatrixState, Provenance,
@@ -55,12 +56,8 @@ fn write_tiny(path: &std::path::Path) {
     .expect("write");
 }
 
-fn temp_file(label: &str) -> PathBuf {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!("kira_shared_org_{label}_{ts}.bin"))
+fn temp_file(label: &str) -> TempPath {
+    TempPath::file("kira_shared_org", label)
 }
 
 fn tiny_input() -> (Vec<String>, Vec<String>, Vec<u64>, Vec<u32>, Vec<u32>) {
@@ -281,7 +278,6 @@ fn roundtrip(label: &str, genes: &[String], barcodes: &[String], col_ptr: &[u64]
     assert_eq!(view.col_ptr(), col_ptr);
     assert!(view.row_idx().is_empty());
     assert!(view.values_u32().is_empty());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -357,7 +353,6 @@ fn rejects_explicit_zero_value_on_read() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -394,7 +389,6 @@ fn rejects_overlapping_sections_with_valid_header_crc() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -419,7 +413,6 @@ fn rejects_corrupted_payload_via_data_crc64() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -440,7 +433,6 @@ fn accepts_legacy_format_1_0_without_payload_checksum() {
     assert_eq!(view.nnz(), 4);
     assert_eq!(view.cell_libsize(), None);
     assert_eq!(view.cell_n_detected(1), 2);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -459,7 +451,6 @@ fn rejects_legacy_format_1_0_with_nonzero_data_crc64() {
         mmap_shared_cache(&path),
         Err(SharedCacheError::Format { .. })
     ));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -485,19 +476,11 @@ fn accepts_future_minor_version_and_rejects_other_major() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn write_leaves_no_temp_file_and_replaces_existing_cache() {
-    let dir = std::env::temp_dir().join(format!(
-        "kira_shared_org_atomic_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempPath::dir("kira_shared_org", "atomic");
     let path = dir.join(SHARED_CACHE_BASENAME);
 
     // First version: 3x2 with nnz = 4.
@@ -526,18 +509,11 @@ fn write_leaves_no_temp_file_and_replaces_existing_cache() {
         "no temp files may remain"
     );
     assert_eq!(mmap_shared_cache(&path).unwrap().nnz(), 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn write_into_missing_directory_fails_without_side_effects() {
-    let dir = std::env::temp_dir().join(format!(
-        "kira_shared_org_missing_{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
+    let dir = TempPath::file("kira_shared_org", "missing_dir");
     let path = dir.join(SHARED_CACHE_BASENAME);
     let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
     let res = write_shared_cache(
@@ -642,7 +618,6 @@ fn roundtrip_feature_identity_and_provenance_blocks() {
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()), 2);
     assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 6);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -657,7 +632,6 @@ fn file_without_blocks_reports_absent_metadata() {
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 3);
     assert!(view.cell_libsize().is_some());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -671,7 +645,6 @@ fn accepts_format_1_1_file_without_block_table() {
     let view = mmap_shared_cache(&path).expect("1.1 must still open");
     assert_eq!(view.provenance(), None);
     assert_eq!(view.gene_totals(), None);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -688,7 +661,6 @@ fn rejects_block_table_in_format_1_1_header() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -778,7 +750,6 @@ fn rejects_unsorted_or_unknown_block_kinds() {
     assert_eq!(view.unknown_block_kinds(), &[99]);
     assert_eq!(view.gene_n_cells(), None);
     assert!(view.gene_totals().is_some());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -792,7 +763,6 @@ fn stats_blocks_match_matrix_and_n_detected_is_derived() {
     assert_eq!(view.gene_n_cells(), Some(&[1u32, 2, 1][..]));
     assert_eq!(view.cell_n_detected(0), 2);
     assert_eq!(view.cell_n_detected(1), 2);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -816,7 +786,6 @@ fn rejects_stats_block_that_disagrees_with_matrix() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -861,7 +830,6 @@ fn roundtrip_layers_sorted_by_name() {
     // Base matrix and stats are untouched by layers.
     assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
     assert_eq!(view.cell_libsize(), Some(&[3u64, 9][..]));
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -965,7 +933,6 @@ fn rejects_non_finite_layer_value_on_read() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1013,7 +980,6 @@ fn rejects_duplicate_barcodes_on_write_and_read() {
         }
         other => panic!("expected Format error, got {other:?}"),
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1034,7 +1000,6 @@ fn duplicate_gene_symbols_are_allowed() {
     )
     .expect("symbols are display names, duplicates are legal");
     assert_eq!(mmap_shared_cache(&path).unwrap().genes(), genes);
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1064,7 +1029,6 @@ fn header_read_is_header_only() {
     f.write_all(&[0xFF]).unwrap();
     drop(f);
     assert!(read_shared_cache_header(&path).is_err());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1104,7 +1068,6 @@ fn trusted_open_skips_semantic_checks_but_keeps_structure() {
     resign(&mut broken);
     std::fs::write(&path, &broken).unwrap();
     assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -1123,5 +1086,4 @@ fn access_patterns_open_successfully() {
         let view = mmap_shared_cache_with(&path, &options).expect("open");
         assert_eq!(view.nnz(), 4);
     }
-    let _ = std::fs::remove_file(&path);
 }
