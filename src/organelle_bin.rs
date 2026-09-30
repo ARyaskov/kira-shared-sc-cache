@@ -339,7 +339,9 @@ fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), Sh
         if offset % ALIGNMENT != 0 {
             return Err(format_error(path, "section offset is not 64-byte aligned"));
         }
-        if offset >= file_len {
+        // A zero-length section (e.g. `row_idx` when nnz == 0) may legitimately
+        // start exactly at end-of-file; `check_range` bounds the section length.
+        if offset > file_len {
             return Err(format_error(path, "section offset out of bounds"));
         }
     }

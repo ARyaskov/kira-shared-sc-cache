@@ -36,7 +36,9 @@ The file is composed of:
    - `values_u32` (`u32[nnz]`)
 5. Optional blocks (reserved, zero in v1)
 
-All header offsets are absolute from file start.
+All header offsets are absolute from file start. A zero-length section (for
+example `row_idx` and `values_u32` when `nnz == 0`) is still assigned an
+aligned offset, which may coincide with `file_bytes`; readers MUST accept it.
 
 ## 4. Header (v1, 256 bytes)
 

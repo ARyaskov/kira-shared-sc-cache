@@ -206,3 +206,44 @@ fn crc64_ecma_known_value() {
     // CRC64-ECMA of "123456789" is 0x6c40df5f0b497347
     assert_eq!(crc64_ecma(b"123456789"), 0x6c40df5f0b497347);
 }
+
+fn roundtrip(label: &str, genes: &[String], barcodes: &[String], col_ptr: &[u64]) {
+    let path = temp_file(label);
+    write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes,
+            barcodes,
+            col_ptr,
+            row_idx: &[],
+            values_u32: &[],
+        },
+    )
+    .expect("write");
+    let view = mmap_shared_cache(&path).expect("mmap");
+    assert_eq!(view.n_genes, genes.len());
+    assert_eq!(view.n_cells, barcodes.len());
+    assert_eq!(view.nnz, 0);
+    assert_eq!(view.col_ptr(), col_ptr);
+    assert!(view.row_idx().is_empty());
+    assert!(view.values_u32().is_empty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn roundtrip_empty_matrix_with_zero_nnz() {
+    let genes = vec!["G1".to_string(), "G2".to_string()];
+    let barcodes = vec!["C1".to_string(), "C2".to_string()];
+    roundtrip("nnz_zero", &genes, &barcodes, &[0, 0, 0]);
+}
+
+#[test]
+fn roundtrip_zero_cells() {
+    let genes = vec!["G1".to_string()];
+    roundtrip("zero_cells", &genes, &[], &[0]);
+}
+
+#[test]
+fn roundtrip_zero_genes_and_zero_cells() {
+    roundtrip("zero_all", &[], &[], &[0]);
+}
