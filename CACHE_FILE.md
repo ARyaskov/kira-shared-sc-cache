@@ -18,10 +18,25 @@ Goals:
 
 - Endianness: little-endian for all numeric fields
 - Float storage: none in v1 (raw counts only)
-- Versioning: strict
+- Versioning: `version_major.version_minor`, current format version is **1.1**
 - Section alignment: 64 bytes
 
-Readers MUST reject unsupported major versions.
+Readers MUST reject unsupported major versions and any minor version newer
+than the one they implement. Minor versions are additive:
+
+| Version | Change |
+| --- | --- |
+| 1.0 | initial layout; `data_crc64` is 0 and the payload is not checksummed |
+| 1.1 | `data_crc64` is mandatory and verified on read (see §4) |
+
+A 1.1 reader accepts 1.0 files as legacy input without payload verification;
+writers MUST emit 1.1.
+
+### Atomic writes
+
+Writers MUST produce the file in a temporary sibling in the same directory,
+`fsync` it, and atomically `rename` it onto the final name. Consumers of a
+shared cache must never observe a partially written file.
 
 ## 3. Layout
 
@@ -64,7 +79,7 @@ Conceptual C layout:
 struct OrganelleHeaderV1 {
   u8  magic[4];          // "KORG"
   u16 version_major;     // 1
-  u16 version_minor;     // 0
+  u16 version_minor;     // 1 (0 = legacy, no payload checksum)
   u32 endian_tag;        // 0x12345678 (LE)
   u32 header_size;       // 256
 
@@ -85,9 +100,22 @@ struct OrganelleHeaderV1 {
   u64 blocks_offset;     // 0 in v1
 
   u64 file_bytes;
-  u64 header_crc64;      // CRC64-ECMA of first 256 bytes with this field zeroed
-  u64 data_crc64;        // 0 in v1
+  u64 header_crc64;      // CRC-64/ECMA-182 of the 256-byte header with this field zeroed
+  u64 data_crc64;        // CRC-64/ECMA-182 of bytes [header_size, file_bytes) incl. padding
 
   u8  reserved[256 - ...]; // zero
 };
 ```
+
+### Checksums
+
+Both checksums use CRC-64/ECMA-182: polynomial `0x42F0E1EBA9EA3693`, initial
+value 0, no input/output reflection, no final XOR; the check value of the
+ASCII string `123456789` is `0x6C40DF5F0B497347`.
+
+- `header_crc64` covers the 256-byte header with bytes `[120, 128)` set to
+  zero. It is computed after `data_crc64` has been filled in.
+- `data_crc64` covers every byte from `header_size` to `file_bytes`, i.e. all
+  sections in canonical order together with their zero padding. Readers of
+  format 1.1 MUST verify it before trusting any section; a mismatch indicates a
+  torn write or on-disk corruption and the file MUST be rejected.

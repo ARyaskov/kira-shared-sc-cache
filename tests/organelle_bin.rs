@@ -11,6 +11,33 @@ use kira_shared_sc_cache::{
     write_shared_cache,
 };
 
+const HEADER_SIZE: usize = 256;
+
+/// Recompute data_crc64 and header_crc64 after patching the file in place, so
+/// a test exercises a specific validator rather than the checksum.
+fn resign(bytes: &mut [u8]) {
+    let data_crc = crc64_ecma(&bytes[HEADER_SIZE..]);
+    bytes[128..136].copy_from_slice(&data_crc.to_le_bytes());
+    bytes[120..128].fill(0);
+    let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
+    bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
+}
+
+fn write_tiny(path: &std::path::Path) {
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    write_shared_cache(
+        path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+        },
+    )
+    .expect("write");
+}
+
 fn temp_file(label: &str) -> PathBuf {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -285,12 +312,13 @@ fn rejects_explicit_zero_value_on_read() {
     )
     .expect("write");
 
-    // values_u32 is the last section: zero its final entry in place.
-    let len = std::fs::metadata(&path).unwrap().len();
-    let mut f = OpenOptions::new().write(true).open(&path).unwrap();
-    f.seek(SeekFrom::Start(len - 4)).unwrap();
-    f.write_all(&[0u8; 4]).unwrap();
-    drop(f);
+    // values_u32 is the last section: zero its final entry and re-sign so the
+    // payload checksum passes and only validate_values can reject the file.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let len = bytes.len();
+    bytes[len - 4..].fill(0);
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
 
     match mmap_shared_cache(&path) {
         Err(SharedCacheError::Format { message, .. }) => {
@@ -322,9 +350,7 @@ fn rejects_overlapping_sections_with_valid_header_crc() {
     let mut bytes = std::fs::read(&path).unwrap();
     let row_idx_offset = u64::from_le_bytes(bytes[80..88].try_into().unwrap());
     bytes[88..96].copy_from_slice(&row_idx_offset.to_le_bytes());
-    bytes[120..128].fill(0);
-    let crc = crc64_ecma(&bytes[..256]);
-    bytes[120..128].copy_from_slice(&crc.to_le_bytes());
+    resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
 
     match mmap_shared_cache(&path) {
@@ -337,4 +363,151 @@ fn rejects_overlapping_sections_with_valid_header_crc() {
         other => panic!("expected Format error, got {other:?}"),
     }
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_corrupted_payload_via_data_crc64() {
+    let path = temp_file("data_crc");
+    write_tiny(&path);
+    let view = mmap_shared_cache(&path).expect("mmap");
+    assert!(view.data_crc64().is_some());
+    drop(view);
+
+    // Simulate a torn write: the last count becomes garbage while the header
+    // (and its CRC) stay intact.
+    let len = std::fs::metadata(&path).unwrap().len();
+    let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(len - 4)).unwrap();
+    f.write_all(&[0xFF; 4]).unwrap();
+    drop(f);
+
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("data_crc64"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn accepts_legacy_format_1_0_without_payload_checksum() {
+    let path = temp_file("legacy_1_0");
+    write_tiny(&path);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
+    bytes[128..136].fill(0);
+    bytes[120..128].fill(0);
+    let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
+    bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    let view = mmap_shared_cache(&path).expect("legacy 1.0 must still open");
+    assert_eq!(view.data_crc64(), None);
+    assert_eq!(view.nnz(), 4);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_legacy_format_1_0_with_nonzero_data_crc64() {
+    let path = temp_file("legacy_bad");
+    write_tiny(&path);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
+    bytes[120..128].fill(0);
+    let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
+    bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(matches!(
+        mmap_shared_cache(&path),
+        Err(SharedCacheError::Format { .. })
+    ));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_future_minor_version() {
+    let path = temp_file("future_minor");
+    write_tiny(&path);
+
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[6..8].copy_from_slice(&2u16.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("minor version"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn write_leaves_no_temp_file_and_replaces_existing_cache() {
+    let dir = std::env::temp_dir().join(format!(
+        "kira_shared_org_atomic_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(SHARED_CACHE_BASENAME);
+
+    // First version: 3x2 with nnz = 4.
+    write_tiny(&path);
+    // Second version: same path, nnz = 0. The rename must replace the file.
+    write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &["G1".to_string()],
+            barcodes: &["C1".to_string()],
+            col_ptr: &[0, 0],
+            row_idx: &[],
+            values_u32: &[],
+        },
+    )
+    .expect("overwrite");
+
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        entries,
+        vec![SHARED_CACHE_BASENAME.to_string()],
+        "no temp files may remain"
+    );
+    assert_eq!(mmap_shared_cache(&path).unwrap().nnz(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_into_missing_directory_fails_without_side_effects() {
+    let dir = std::env::temp_dir().join(format!(
+        "kira_shared_org_missing_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join(SHARED_CACHE_BASENAME);
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    let res = write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+        },
+    );
+    assert!(matches!(res, Err(SharedCacheError::Io { .. })));
+    assert!(!dir.exists());
 }

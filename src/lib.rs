@@ -8,6 +8,7 @@ pub use expr_bin::{
 };
 pub use naming::{SHARED_CACHE_BASENAME, resolve_shared_cache_filename};
 pub use organelle_bin::{
-    SharedCacheError, SharedCacheMmap, SharedCacheOwned, SharedCacheWriteInput, crc64_ecma,
-    mmap_shared_cache, read_shared_cache_owned, validate_dimensions, write_shared_cache,
+    Crc64Ecma, SharedCacheError, SharedCacheMmap, SharedCacheOwned, SharedCacheWriteInput,
+    crc64_ecma, mmap_shared_cache, read_shared_cache_owned, validate_dimensions,
+    write_shared_cache,
 };

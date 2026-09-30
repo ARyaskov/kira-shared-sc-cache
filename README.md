@@ -13,7 +13,8 @@ This crate is intended for reuse across Kira tools (`kira-organelle`, `kira-mito
 
 - Deterministic binary layout and strict validation.
 - Memory-mapped readers for fast startup and low overhead.
-- Header integrity checks (`CRC64-ECMA`) for `kira-organelle.bin`.
+- Header and payload integrity checks (CRC-64/ECMA-182) for `kira-organelle.bin`.
+- Atomic writes (temporary sibling file + rename): consumers never see a torn cache.
 - Unified cache naming helper for prefixed and non-prefixed datasets.
 - Stable Rust API (edition 2024, Rust 1.95+).
 

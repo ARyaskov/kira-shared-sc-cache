@@ -10,11 +10,14 @@ const HEADER_SIZE: usize = 256;
 const ALIGNMENT: usize = 64;
 const MAGIC: &[u8; 4] = b"KORG";
 const VERSION_MAJOR: u16 = 1;
-const VERSION_MINOR: u16 = 0;
+/// Format minor version written by this crate. Minor 1 adds a mandatory
+/// payload checksum (`data_crc64`); minor 0 files are read as legacy.
+const VERSION_MINOR: u16 = 1;
 const ENDIAN_TAG: u32 = 0x1234_5678;
 const CRC64_ECMA_POLY: u64 = 0x42F0_E1EB_A9EA_3693;
 
 const WRITE_BUF: usize = 1 << 20;
+const ZERO_PAD: [u8; ALIGNMENT] = [0u8; ALIGNMENT];
 
 #[derive(Debug, Error)]
 pub enum SharedCacheError {
@@ -40,6 +43,7 @@ pub struct SharedCacheMmap {
     nnz: usize,
     genes: Vec<String>,
     barcodes: Vec<String>,
+    data_crc64: Option<u64>,
     col_ptr_range: Range<usize>,
     row_idx_range: Range<usize>,
     values_u32_range: Range<usize>,
@@ -69,6 +73,13 @@ impl SharedCacheMmap {
     /// Cell barcodes, one per column.
     pub fn barcodes(&self) -> &[String] {
         &self.barcodes
+    }
+
+    /// CRC-64/ECMA-182 of the payload (`header_size..file_bytes`), verified
+    /// on open. `None` for legacy format 1.0 files, which carry no payload
+    /// checksum.
+    pub fn data_crc64(&self) -> Option<u64> {
+        self.data_crc64
     }
 
     /// CSC column pointers, `n_cells + 1` entries.
@@ -223,6 +234,18 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         ));
     }
 
+    // Format 1.1+ carries a payload checksum; 1.0 files are accepted as
+    // legacy without one (validate_header requires data_crc64 == 0 there).
+    let data_crc64 = if read_u16(header, 6) >= 1 {
+        let expected = read_u64(header, 128);
+        if crc64_ecma(&mmap[HEADER_SIZE..]) != expected {
+            return Err(format_error(path, "data_crc64 mismatch"));
+        }
+        Some(expected)
+    } else {
+        None
+    };
+
     let genes = parse_string_table(
         path,
         &mmap,
@@ -277,6 +300,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         nnz,
         genes,
         barcodes,
+        data_crc64,
         col_ptr_range,
         row_idx_range,
         values_u32_range,
@@ -303,15 +327,99 @@ pub fn write_shared_cache(
     let genes_table = encode_string_table(path, input.genes)?;
     let barcodes_table = encode_string_table(path, input.barcodes)?;
 
-    let SectionLayout {
-        genes_table_offset,
-        barcodes_table_offset,
-        col_ptr_offset,
-        row_idx_offset,
-        values_u32_offset,
-        file_bytes,
-        ..
-    } = canonical_layout(path, n_cells, nnz, genes_table.len(), barcodes_table.len())?;
+    let layout = canonical_layout(path, n_cells, nnz, genes_table.len(), barcodes_table.len())?;
+
+    let tmp_path = temp_sibling_path(path)?;
+    let result = write_cache_file(
+        &tmp_path,
+        path,
+        input,
+        &genes_table,
+        &barcodes_table,
+        &layout,
+    )
+    .and_then(|()| {
+        std::fs::rename(&tmp_path, path).map_err(|source| SharedCacheError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return result;
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// Temporary file next to `path` so that the final `rename` stays on one
+/// filesystem and is atomic.
+fn temp_sibling_path(path: &Path) -> Result<PathBuf, SharedCacheError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format_error(path, "cache path has no file name"))?;
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(name);
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    Ok(path.with_file_name(tmp_name))
+}
+
+/// Best-effort durability of the directory entry created by `rename`.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Serialize the cache into `tmp_path`; `path` is only used for error context.
+///
+/// Sections are written in canonical order while a running CRC covers every
+/// payload byte, including the zero padding between sections, so the header
+/// (written last) carries the checksum of exactly `header_size..file_bytes`.
+fn write_cache_file(
+    tmp_path: &Path,
+    path: &Path,
+    input: &SharedCacheWriteInput<'_>,
+    genes_table: &[u8],
+    barcodes_table: &[u8],
+    layout: &SectionLayout,
+) -> Result<(), SharedCacheError> {
+    let io = |source| SharedCacheError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let file = File::create(tmp_path).map_err(io)?;
+    file.set_len(layout.file_bytes as u64).map_err(io)?;
+    let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
+    let mut hasher = Crc64Ecma::new();
+
+    let mut cursor = HEADER_SIZE;
+    let sections: [(usize, &[u8]); 5] = [
+        (layout.genes_table_offset, genes_table),
+        (layout.barcodes_table_offset, barcodes_table),
+        (layout.col_ptr_offset, le_bytes(input.col_ptr)),
+        (layout.row_idx_offset, le_bytes(input.row_idx)),
+        (layout.values_u32_offset, le_bytes(input.values_u32)),
+    ];
+    for (offset, bytes) in sections {
+        debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
+        hasher.update(&ZERO_PAD[..offset - cursor]);
+        hasher.update(bytes);
+        write_at(&mut writer, offset, bytes, path)?;
+        cursor = offset + bytes.len();
+    }
+    debug_assert_eq!(cursor, layout.file_bytes);
+    let data_crc64 = hasher.finalize();
 
     let mut header = [0u8; HEADER_SIZE];
     header[0..4].copy_from_slice(MAGIC);
@@ -319,52 +427,26 @@ pub fn write_shared_cache(
     write_u16(&mut header, 6, VERSION_MINOR);
     write_u32(&mut header, 8, ENDIAN_TAG);
     write_u32(&mut header, 12, HEADER_SIZE as u32);
-    write_u64(&mut header, 16, n_genes as u64);
-    write_u64(&mut header, 24, n_cells as u64);
-    write_u64(&mut header, 32, nnz as u64);
-    write_u64(&mut header, 40, genes_table_offset as u64);
+    write_u64(&mut header, 16, input.genes.len() as u64);
+    write_u64(&mut header, 24, input.barcodes.len() as u64);
+    write_u64(&mut header, 32, input.values_u32.len() as u64);
+    write_u64(&mut header, 40, layout.genes_table_offset as u64);
     write_u64(&mut header, 48, genes_table.len() as u64);
-    write_u64(&mut header, 56, barcodes_table_offset as u64);
+    write_u64(&mut header, 56, layout.barcodes_table_offset as u64);
     write_u64(&mut header, 64, barcodes_table.len() as u64);
-    write_u64(&mut header, 72, col_ptr_offset as u64);
-    write_u64(&mut header, 80, row_idx_offset as u64);
-    write_u64(&mut header, 88, values_u32_offset as u64);
+    write_u64(&mut header, 72, layout.col_ptr_offset as u64);
+    write_u64(&mut header, 80, layout.row_idx_offset as u64);
+    write_u64(&mut header, 88, layout.values_u32_offset as u64);
     write_u64(&mut header, 96, 0);
     write_u64(&mut header, 104, 0);
-    write_u64(&mut header, 112, file_bytes as u64);
-    write_u64(&mut header, 128, 0);
-    let crc = crc64_ecma(&header);
-    write_u64(&mut header, 120, crc);
-
-    let file = File::create(path).map_err(|source| SharedCacheError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.set_len(file_bytes as u64)
-        .map_err(|source| SharedCacheError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
-
+    write_u64(&mut header, 112, layout.file_bytes as u64);
+    write_u64(&mut header, 128, data_crc64);
+    let header_crc64 = crc64_ecma(&header);
+    write_u64(&mut header, 120, header_crc64);
     write_at(&mut writer, 0, &header, path)?;
-    write_at(&mut writer, genes_table_offset, &genes_table, path)?;
-    write_at(&mut writer, barcodes_table_offset, &barcodes_table, path)?;
 
-    write_slice_le::<u64>(&mut writer, col_ptr_offset, input.col_ptr, path)?;
-    write_slice_le::<u32>(&mut writer, row_idx_offset, input.row_idx, path)?;
-    write_slice_le::<u32>(&mut writer, values_u32_offset, input.values_u32, path)?;
-
-    let file = writer.into_inner().map_err(|err| SharedCacheError::Io {
-        path: path.to_path_buf(),
-        source: err.into_error(),
-    })?;
-    file.sync_all().map_err(|source| SharedCacheError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    Ok(())
+    let file = writer.into_inner().map_err(|err| io(err.into_error()))?;
+    file.sync_all().map_err(io)
 }
 
 fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), SharedCacheError> {
@@ -375,7 +457,8 @@ fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), Sh
     if read_u16(header, 4) != VERSION_MAJOR {
         return Err(format_error(path, "unsupported major version"));
     }
-    if read_u16(header, 6) != VERSION_MINOR {
+    let version_minor = read_u16(header, 6);
+    if version_minor > VERSION_MINOR {
         return Err(format_error(path, "unsupported minor version"));
     }
     if read_u32(header, 8) != ENDIAN_TAG {
@@ -392,12 +475,14 @@ fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), Sh
 
     let n_blocks = read_u64(header, 96);
     let blocks_offset = read_u64(header, 104);
-    let data_crc64 = read_u64(header, 128);
-    if n_blocks != 0 || blocks_offset != 0 || data_crc64 != 0 {
+    if n_blocks != 0 || blocks_offset != 0 {
         return Err(format_error(
             path,
-            "v1 requires n_blocks=0, blocks_offset=0, data_crc64=0",
+            "v1 requires n_blocks=0 and blocks_offset=0",
         ));
+    }
+    if version_minor == 0 && read_u64(header, 128) != 0 {
+        return Err(format_error(path, "v1.0 requires data_crc64=0"));
     }
 
     // Verify header_crc64 with that field zeroed.
@@ -654,25 +739,21 @@ fn write_at<W: Write + Seek>(
         })
 }
 
-/// POD types that can be written as raw little-endian bytes.
+/// POD integer types whose in-memory bytes equal the on-disk little-endian layout.
 trait LeBytes {}
 impl LeBytes for u32 {}
 impl LeBytes for u64 {}
 
-fn write_slice_le<T: LeBytes>(
-    writer: &mut BufWriter<File>,
-    offset: usize,
-    data: &[T],
-    path: &Path,
-) -> Result<(), SharedCacheError> {
+/// View a slice of POD integers as raw little-endian bytes.
+fn le_bytes<T: LeBytes>(data: &[T]) -> &[u8] {
     #[cfg(not(target_endian = "little"))]
     compile_error!("kira-shared-sc-cache requires a little-endian host (see CACHE_FILE.md)");
 
     let byte_len = std::mem::size_of_val(data);
-    // SAFETY: u32/u64 are POD; LE host means the bytes already match the
-    // on-disk layout.
-    let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
-    write_at(writer, offset, bytes, path)
+    // SAFETY: T is a POD integer (LeBytes is sealed to u32/u64); on a
+    // little-endian host its bytes already match the on-disk layout, and
+    // `byte_len` is exactly the slice's size in bytes.
+    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) }
 }
 
 #[inline]
@@ -744,15 +825,45 @@ fn crc_table() -> &'static [u64; 256] {
     })
 }
 
-/// CRC64-ECMA: poly=0x42F0_E1EB_A9EA_3693, init=0, no reflection, no XOR-out.
-pub fn crc64_ecma(bytes: &[u8]) -> u64 {
-    let table = crc_table();
-    let mut crc = 0u64;
-    for &b in bytes {
-        let idx = ((crc >> 56) as u8) ^ b;
-        crc = (crc << 8) ^ table[idx as usize];
+/// Streaming CRC-64/ECMA-182 hasher: poly=0x42F0_E1EB_A9EA_3693, init=0,
+/// no reflection, no XOR-out. Check value for `"123456789"` is
+/// `0x6c40df5f0b497347`.
+#[derive(Debug, Clone)]
+pub struct Crc64Ecma {
+    crc: u64,
+}
+
+impl Default for Crc64Ecma {
+    fn default() -> Self {
+        Self::new()
     }
-    crc
+}
+
+impl Crc64Ecma {
+    pub fn new() -> Self {
+        Self { crc: 0 }
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        let table = crc_table();
+        let mut crc = self.crc;
+        for &b in bytes {
+            let idx = ((crc >> 56) as u8) ^ b;
+            crc = (crc << 8) ^ table[idx as usize];
+        }
+        self.crc = crc;
+    }
+
+    pub fn finalize(&self) -> u64 {
+        self.crc
+    }
+}
+
+/// One-shot CRC-64/ECMA-182 of `bytes`; see [`Crc64Ecma`].
+pub fn crc64_ecma(bytes: &[u8]) -> u64 {
+    let mut hasher = Crc64Ecma::new();
+    hasher.update(bytes);
+    hasher.finalize()
 }
 
 #[cfg(test)]
@@ -787,5 +898,15 @@ mod tests {
         for s in samples {
             assert_eq!(crc64_ecma(s), bitwise_crc64_ecma(s), "input={s:?}");
         }
+    }
+
+    #[test]
+    fn crc64_streaming_matches_one_shot() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut hasher = Crc64Ecma::new();
+        for chunk in data.chunks(37) {
+            hasher.update(chunk);
+        }
+        assert_eq!(hasher.finalize(), crc64_ecma(&data));
     }
 }
