@@ -293,7 +293,69 @@ pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCa
     })
 }
 
+/// Expected access pattern of the mapping after validation, forwarded to
+/// `madvise` on unix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AccessPattern {
+    /// No hint (default): suits mixed per-cell scans and random lookups.
+    #[default]
+    Normal,
+    /// Whole-file linear scans: aggressive read-ahead.
+    Sequential,
+    /// Scattered lookups: no read-ahead.
+    Random,
+}
+
+/// How much of the file to check when opening it.
+///
+/// The default verifies everything. Both switches only skip work that
+/// establishes *semantic* trust (checksum, CSC invariants, block contents);
+/// the header CRC, the canonical layout and every bounds check that keeps
+/// the zero-copy accessors memory-safe always run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedCacheOpenOptions {
+    pub access: AccessPattern,
+    /// Verify `data_crc64` over the whole payload (formats 1.1+).
+    pub verify_checksum: bool,
+    /// Scan the CSC arrays (monotone `col_ptr`, sorted in-bounds `row_idx`,
+    /// no explicit zeros), check barcode / feature-ID uniqueness, compare
+    /// the statistics blocks with the matrix and check layer finiteness.
+    pub validate_content: bool,
+}
+
+impl Default for SharedCacheOpenOptions {
+    fn default() -> Self {
+        Self::STRICT
+    }
+}
+
+impl SharedCacheOpenOptions {
+    /// Everything verified (the default).
+    pub const STRICT: Self = Self {
+        access: AccessPattern::Normal,
+        verify_checksum: true,
+        validate_content: true,
+    };
+
+    /// Structural checks only. Use for a file this process wrote or fully
+    /// validated earlier in the same pipeline run; `data_crc64()` then
+    /// reports the recorded, unverified value.
+    pub const TRUSTED: Self = Self {
+        access: AccessPattern::Normal,
+        verify_checksum: false,
+        validate_content: false,
+    };
+}
+
+/// Open with [`SharedCacheOpenOptions::STRICT`].
 pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
+    mmap_shared_cache_with(path, &SharedCacheOpenOptions::STRICT)
+}
+
+pub fn mmap_shared_cache_with(
+    path: &Path,
+    options: &SharedCacheOpenOptions,
+) -> Result<SharedCacheMmap, SharedCacheError> {
     let io = |source| SharedCacheError::Io {
         path: path.to_path_buf(),
         source,
@@ -308,7 +370,8 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     // modified concurrently (writers replace it atomically via rename).
     let mmap = unsafe { Mmap::map(&file).map_err(io)? };
     #[cfg(unix)]
-    {
+    if options.verify_checksum || options.validate_content {
+        // Validation streams through the whole file once.
         let _ = mmap.advise(memmap2::Advice::Sequential);
     }
 
@@ -411,7 +474,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     // legacy without one (validate_header requires data_crc64 == 0 there).
     let data_crc64 = if read_u16(header, 6) >= 1 {
         let expected = read_u64(header, 128);
-        if crc64_ecma(&mmap[HEADER_SIZE..]) != expected {
+        if options.verify_checksum && crc64_ecma(&mmap[HEADER_SIZE..]) != expected {
             return Err(format_error(path, "data_crc64 mismatch"));
         }
         Some(expected)
@@ -435,7 +498,9 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         Some(n_cells),
         "barcodes",
     )?;
-    validate_unique(path, &barcodes, "barcodes")?;
+    if options.validate_content {
+        validate_unique(path, &barcodes, "barcodes")?;
+    }
 
     let col_ptr_range = range(
         path,
@@ -464,9 +529,31 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     let col_ptr = unsafe { section_slice::<u64>(&mmap, &col_ptr_range) };
     let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
     let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
-    let stats = scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?;
+    let stats = if options.validate_content {
+        Some(scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?)
+    } else {
+        None
+    };
 
-    let blocks = decode_blocks(path, &mmap, &entries, &layout.blocks, n_genes, nnz, &stats)?;
+    let blocks = decode_blocks(
+        path,
+        &mmap,
+        &entries,
+        &layout.blocks,
+        n_genes,
+        nnz,
+        stats.as_ref(),
+    )?;
+
+    #[cfg(unix)]
+    {
+        let advice = match options.access {
+            AccessPattern::Normal => memmap2::Advice::Normal,
+            AccessPattern::Sequential => memmap2::Advice::Sequential,
+            AccessPattern::Random => memmap2::Advice::Random,
+        };
+        let _ = mmap.advise(advice);
+    }
 
     Ok(SharedCacheMmap {
         mmap,
@@ -512,7 +599,7 @@ fn decode_blocks(
     ranges: &[Range<usize>],
     n_genes: usize,
     nnz: usize,
-    stats: &CscStats,
+    stats: Option<&CscStats>,
 ) -> Result<DecodedBlocks, SharedCacheError> {
     let mut out = DecodedBlocks::default();
     let mut prev: Option<(u32, &str)> = None;
@@ -553,7 +640,9 @@ fn decode_blocks(
             BlockKind::FeatureIds => {
                 expect_plain("FeatureIds")?;
                 let ids = table(Some(n_genes), "feature_ids")?;
-                validate_unique(path, &ids, "feature_ids")?;
+                if stats.is_some() {
+                    validate_unique(path, &ids, "feature_ids")?;
+                }
                 out.feature_ids = Some(ids);
             }
             BlockKind::FeatureTypes => {
@@ -570,7 +659,7 @@ fn decode_blocks(
                 expect_plain("CellLibsize")?;
                 // SAFETY: block payloads are 64-byte aligned and in bounds.
                 let stored = unsafe { stats_slice::<u64>(path, mmap, r, "CellLibsize")? };
-                if stored != stats.cell_libsize.as_slice() {
+                if stats.is_some_and(|s| stored != s.cell_libsize.as_slice()) {
                     return Err(format_error(
                         path,
                         "CellLibsize block disagrees with the matrix",
@@ -582,7 +671,7 @@ fn decode_blocks(
                 expect_plain("GeneTotals")?;
                 // SAFETY: see CellLibsize.
                 let stored = unsafe { stats_slice::<u64>(path, mmap, r, "GeneTotals")? };
-                if stored != stats.gene_totals.as_slice() {
+                if stats.is_some_and(|s| stored != s.gene_totals.as_slice()) {
                     return Err(format_error(
                         path,
                         "GeneTotals block disagrees with the matrix",
@@ -594,7 +683,7 @@ fn decode_blocks(
                 expect_plain("GeneNCells")?;
                 // SAFETY: see CellLibsize.
                 let stored = unsafe { stats_slice::<u32>(path, mmap, r, "GeneNCells")? };
-                if stored != stats.gene_n_cells.as_slice() {
+                if stats.is_some_and(|s| stored != s.gene_n_cells.as_slice()) {
                     return Err(format_error(
                         path,
                         "GeneNCells block disagrees with the matrix",
@@ -615,7 +704,7 @@ fn decode_blocks(
                         &format!("layer {:?} must hold nnz values", entry.name),
                     ));
                 }
-                if dtype == LayerDtype::F32 {
+                if dtype == LayerDtype::F32 && stats.is_some() {
                     // SAFETY: see CellLibsize.
                     let values = unsafe { section_slice::<f32>(mmap, r) };
                     validate_finite(path, values, &entry.name)?;

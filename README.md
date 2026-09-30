@@ -40,6 +40,8 @@ use kira_shared_sc_cache::{
     Layer, LayerInput, LayerValues, LayerMeta, LayerDtype,
     write_shared_cache,
     mmap_shared_cache,
+    mmap_shared_cache_with, SharedCacheOpenOptions, AccessPattern,
+    read_shared_cache_header, SharedCacheHeader,
     read_shared_cache_owned,
     validate_dimensions,
 
@@ -217,6 +219,33 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 ### Read (owned)
 
 Use `read_shared_cache_owned` when you need owned vectors detached from mmap lifetime.
+
+### Open options
+
+`mmap_shared_cache` verifies everything: header CRC, canonical layout,
+payload CRC, CSC invariants, barcode uniqueness, statistics blocks and
+layers. That is one linear pass over the file. When a tool has just written
+the cache, or validated it earlier in the same run, it can skip the semantic
+checks; structural bounds checks that keep the zero-copy views memory-safe
+always run.
+
+```rust
+use std::path::Path;
+use kira_shared_sc_cache::{AccessPattern, SharedCacheOpenOptions, mmap_shared_cache_with};
+
+fn open_fast(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let options = SharedCacheOpenOptions {
+        access: AccessPattern::Random, // madvise hint after validation
+        ..SharedCacheOpenOptions::TRUSTED         // no payload CRC, no CSC scan
+    };
+    let cache = mmap_shared_cache_with(path, &options)?;
+    let _ = cache.nnz();
+    Ok(())
+}
+```
+
+`read_shared_cache_header` / `validate_dimensions` read only the 256-byte
+header and are the right tools for a quick existence or dimension check.
 
 ## `expr.bin`
 

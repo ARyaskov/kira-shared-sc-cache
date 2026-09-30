@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kira_shared_sc_cache::{
-    Layer, LayerDtype, LayerInput, LayerValues, MatrixState, Provenance, SHARED_CACHE_BASENAME,
-    SharedCacheError, SharedCacheWriteInput, SourceFile, crc64_ecma, mmap_shared_cache,
-    read_shared_cache_header, read_shared_cache_owned, resolve_shared_cache_filename,
-    validate_dimensions, write_shared_cache,
+    AccessPattern, Layer, LayerDtype, LayerInput, LayerValues, MatrixState, Provenance,
+    SHARED_CACHE_BASENAME, SharedCacheError, SharedCacheOpenOptions, SharedCacheWriteInput,
+    SourceFile, crc64_ecma, mmap_shared_cache, mmap_shared_cache_with, read_shared_cache_header,
+    read_shared_cache_owned, resolve_shared_cache_filename, validate_dimensions,
+    write_shared_cache,
 };
 
 const HEADER_SIZE: usize = 256;
@@ -1045,5 +1046,64 @@ fn header_read_is_header_only() {
     f.write_all(&[0xFF]).unwrap();
     drop(f);
     assert!(read_shared_cache_header(&path).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn trusted_open_skips_semantic_checks_but_keeps_structure() {
+    let path = temp_file("trusted");
+    write_tiny(&path);
+
+    // Corrupt one count (torn write) without re-signing.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let nnz = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let values_offset = u64::from_le_bytes(bytes[88..96].try_into().unwrap()) as usize;
+    let last = values_offset + (nnz - 1) * 4;
+    bytes[last..last + 4].copy_from_slice(&99u32.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    assert!(mmap_shared_cache(&path).is_err(), "strict must reject");
+    let view =
+        mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).expect("trusted opens");
+    assert_eq!(view.values_u32(), &[1, 2, 4, 99]);
+    assert!(view.data_crc64().is_some(), "recorded, unverified");
+    assert!(
+        view.cell_libsize().is_some(),
+        "stats block present, not compared"
+    );
+
+    // Checksum on, content scan off: still rejected by the CRC.
+    let crc_only = SharedCacheOpenOptions {
+        verify_checksum: true,
+        validate_content: false,
+        ..SharedCacheOpenOptions::TRUSTED
+    };
+    assert!(mmap_shared_cache_with(&path, &crc_only).is_err());
+
+    // Structural damage is rejected even when trusted: break the canonical layout.
+    let mut broken = bytes.clone();
+    broken[88..96].copy_from_slice(&(values_offset as u64 + 64).to_le_bytes());
+    resign(&mut broken);
+    std::fs::write(&path, &broken).unwrap();
+    assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn access_patterns_open_successfully() {
+    let path = temp_file("access");
+    write_tiny(&path);
+    for access in [
+        AccessPattern::Normal,
+        AccessPattern::Sequential,
+        AccessPattern::Random,
+    ] {
+        let options = SharedCacheOpenOptions {
+            access,
+            ..SharedCacheOpenOptions::STRICT
+        };
+        let view = mmap_shared_cache_with(&path, &options).expect("open");
+        assert_eq!(view.nnz(), 4);
+    }
     let _ = std::fs::remove_file(&path);
 }
