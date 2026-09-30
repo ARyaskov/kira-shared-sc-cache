@@ -1,19 +1,37 @@
+//! `expr.bin`: dense `genes x samples` `f32` matrix with a transform
+//! descriptor and optional axis names. See CACHE_FILE.md §6.
+
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::BufWriter;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 use thiserror::Error;
 
+use crate::atomic::{replace_atomically, temp_sibling_path};
+use crate::bytes::{
+    ALIGNMENT, ZERO_PAD, check_range, le_bytes, read_f32, read_u32, read_u64, section_slice,
+    write_at, write_f32, write_u32, write_u64,
+};
+use crate::crc64::{Crc64Ecma, crc64_ecma};
+use crate::string_table::{encode_string_table, parse_string_table};
+
 const MAGIC: &[u8; 8] = b"KIRAMTX\0";
-const VERSION: u32 = 1;
-const HEADER_LEN: usize = 24;
+/// Format version written by this crate.
+const VERSION: u32 = 2;
+/// Legacy header: magic, version, genes, samples, flags.
+const HEADER_LEN_V1: usize = 24;
+/// Current header, padded to two section boundaries.
+const HEADER_LEN_V2: usize = 128;
 const MODE_MASK: u32 = 0xFF;
 
 const WRITE_BUF: usize = 1 << 20;
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+/// What one column (sample) of the matrix represents.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum ExprCacheMode {
+    #[default]
     Unknown,
     Sample,
     Cluster,
@@ -30,13 +48,155 @@ impl ExprCacheMode {
         }
     }
 
-    fn from_flags(flags: u32) -> Self {
+    fn from_flags(flags: u32) -> Option<Self> {
         match flags & MODE_MASK {
-            1 => Self::Sample,
-            2 => Self::Cluster,
-            3 => Self::Cell,
-            _ => Self::Unknown,
+            0 => Some(Self::Unknown),
+            1 => Some(Self::Sample),
+            2 => Some(Self::Cluster),
+            3 => Some(Self::Cell),
+            _ => None,
         }
+    }
+}
+
+/// Family of transformation applied to the stored values.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ExprTransformKind {
+    /// Not recorded (legacy files, or producer did not say).
+    #[default]
+    Unknown = 0,
+    /// Raw counts, possibly summed over cells.
+    RawCounts = 1,
+    /// Counts divided by a per-column size factor and multiplied by
+    /// `scale_factor` (e.g. CPM, CP10K); no log.
+    SizeFactorNormalized = 2,
+    /// `log_base(x_normalized + pseudocount)` with `x_normalized` as above
+    /// (e.g. `ln(1 + CP10K)`).
+    LogNormalized = 3,
+    /// Centered / scaled values (e.g. per-gene z-scores); not comparable
+    /// across files.
+    Scaled = 4,
+}
+
+impl ExprTransformKind {
+    fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::RawCounts),
+            2 => Some(Self::SizeFactorNormalized),
+            3 => Some(Self::LogNormalized),
+            4 => Some(Self::Scaled),
+            _ => None,
+        }
+    }
+}
+
+/// Logarithm base of a [`ExprTransformKind::LogNormalized`] transform.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum LogBase {
+    #[default]
+    None = 0,
+    Natural = 1,
+    Log2 = 2,
+    Log10 = 10,
+}
+
+impl LogBase {
+    fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Natural),
+            2 => Some(Self::Log2),
+            10 => Some(Self::Log10),
+            _ => None,
+        }
+    }
+}
+
+/// Full description of how the stored values were derived from counts.
+///
+/// Recording it lets a consumer refuse to log-normalize twice or to compare
+/// CPM with CP10K values, two silent errors that corrupt downstream scores.
+#[derive(Debug, Copy, Clone, PartialEq, Default)]
+pub struct ExprTransform {
+    pub kind: ExprTransformKind,
+    /// Target column sum after size-factor normalization (1e4 for CP10K,
+    /// 1e6 for CPM). `0` means "size factors without a fixed target" or
+    /// not applicable.
+    pub scale_factor: f32,
+    /// Constant added before the logarithm (`1` for `log1p`).
+    pub pseudocount: f32,
+    pub log_base: LogBase,
+}
+
+impl ExprTransform {
+    pub const UNKNOWN: Self = Self {
+        kind: ExprTransformKind::Unknown,
+        scale_factor: 0.0,
+        pseudocount: 0.0,
+        log_base: LogBase::None,
+    };
+
+    pub const RAW_COUNTS: Self = Self {
+        kind: ExprTransformKind::RawCounts,
+        scale_factor: 0.0,
+        pseudocount: 0.0,
+        log_base: LogBase::None,
+    };
+
+    /// `ln(1 + 1e4 * count / column_sum)`, the Seurat/scanpy default.
+    pub const LOG1P_CP10K: Self = Self {
+        kind: ExprTransformKind::LogNormalized,
+        scale_factor: 1e4,
+        pseudocount: 1.0,
+        log_base: LogBase::Natural,
+    };
+
+    /// `ln(1 + 1e6 * count / column_sum)`.
+    pub const LOG1P_CPM: Self = Self {
+        kind: ExprTransformKind::LogNormalized,
+        scale_factor: 1e6,
+        pseudocount: 1.0,
+        log_base: LogBase::Natural,
+    };
+
+    /// Internal consistency of the descriptor.
+    fn validate(&self) -> Result<(), String> {
+        let finite_non_negative = |v: f32, what: &str| {
+            if !v.is_finite() || v < 0.0 {
+                Err(format!("transform {what} must be finite and non-negative"))
+            } else {
+                Ok(())
+            }
+        };
+        finite_non_negative(self.scale_factor, "scale_factor")?;
+        finite_non_negative(self.pseudocount, "pseudocount")?;
+        let no_log = self.log_base == LogBase::None && self.pseudocount == 0.0;
+        match self.kind {
+            ExprTransformKind::Unknown
+            | ExprTransformKind::RawCounts
+            | ExprTransformKind::Scaled => {
+                if self.scale_factor != 0.0 || !no_log {
+                    return Err(format!(
+                        "transform kind {:?} takes no scale_factor, pseudocount or log_base",
+                        self.kind
+                    ));
+                }
+            }
+            ExprTransformKind::SizeFactorNormalized => {
+                if !no_log {
+                    return Err("SizeFactorNormalized takes no pseudocount or log_base".to_string());
+                }
+            }
+            ExprTransformKind::LogNormalized => {
+                if self.log_base == LogBase::None {
+                    return Err("LogNormalized requires a log_base".to_string());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -59,34 +219,102 @@ pub enum ExprBinError {
         expected: usize,
         actual: usize,
     },
+    #[error("expr cache format error in {path:?}: {message}")]
+    Format { path: PathBuf, message: String },
 }
 
+fn format_error(path: &Path, message: impl Into<String>) -> ExprBinError {
+    ExprBinError::Format {
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
+}
+
+/// Input for [`write_expr_bin_with_metadata`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExprBinWriteInput<'a> {
+    pub genes: usize,
+    pub samples: usize,
+    /// Row-major `genes x samples`, every value finite.
+    pub values: &'a [f32],
+    pub mode: ExprCacheMode,
+    pub transform: ExprTransform,
+    /// One name per row (gene). Optional.
+    pub gene_names: Option<&'a [String]>,
+    /// One name per column (sample / cluster / cell). Optional; must be
+    /// unique when present.
+    pub sample_names: Option<&'a [String]>,
+}
+
+/// Memory-mapped, validated view of an `expr.bin` file.
 #[derive(Debug)]
 pub struct ExprBinMmap {
     mmap: Mmap,
-    pub genes: usize,
-    pub samples: usize,
-    pub mode: ExprCacheMode,
+    version: u32,
+    genes: usize,
+    samples: usize,
+    mode: ExprCacheMode,
+    transform: ExprTransform,
+    values_range: Range<usize>,
+    gene_names: Option<Vec<String>>,
+    sample_names: Option<Vec<String>>,
+    data_crc64: Option<u64>,
 }
 
 impl ExprBinMmap {
-    /// View the dense expression buffer as `&[f32]`.
-    ///
-    /// Safe because `HEADER_LEN` is a multiple of `align_of::<f32>()`, the
-    /// mmap base is page-aligned, and `mmap_expr_bin` validates the byte
-    /// length.
-    pub fn values(&self) -> &[f32] {
-        let values_len = self.genes * self.samples;
-        let values_bytes = &self.mmap[HEADER_LEN..HEADER_LEN + values_len * 4];
-        debug_assert_eq!(
-            (values_bytes.as_ptr() as usize) % std::mem::align_of::<f32>(),
-            0
-        );
-        unsafe { std::slice::from_raw_parts(values_bytes.as_ptr() as *const f32, values_len) }
+    /// On-disk format version (1 = legacy, 2 = current).
+    pub fn version(&self) -> u32 {
+        self.version
     }
 
+    /// Number of rows.
+    pub fn genes(&self) -> usize {
+        self.genes
+    }
+
+    /// Number of columns.
+    pub fn samples(&self) -> usize {
+        self.samples
+    }
+
+    pub fn mode(&self) -> ExprCacheMode {
+        self.mode
+    }
+
+    /// Transform descriptor; `ExprTransform::UNKNOWN` for legacy files.
+    pub fn transform(&self) -> ExprTransform {
+        self.transform
+    }
+
+    /// Row names, if recorded.
+    pub fn gene_names(&self) -> Option<&[String]> {
+        self.gene_names.as_deref()
+    }
+
+    /// Column names, if recorded.
+    pub fn sample_names(&self) -> Option<&[String]> {
+        self.sample_names.as_deref()
+    }
+
+    /// Payload checksum verified on open; `None` for legacy version 1 files.
+    pub fn data_crc64(&self) -> Option<u64> {
+        self.data_crc64
+    }
+
+    /// The dense row-major buffer, `genes * samples` entries.
+    pub fn values(&self) -> &[f32] {
+        // SAFETY: the range was validated on open, starts on a 4-byte
+        // boundary (24 for v1, 128 for v2) and is genes * samples * 4 long.
+        unsafe { section_slice::<f32>(&self.mmap, &self.values_range) }
+    }
+
+    /// Value at (`gene`, `sample`). Panics when out of range.
     #[inline]
     pub fn get(&self, gene: usize, sample: usize) -> f32 {
+        assert!(
+            gene < self.genes && sample < self.samples,
+            "index out of range"
+        );
         self.values()[gene * self.samples + sample]
     }
 }
@@ -107,134 +335,427 @@ pub fn write_expr_bin_with_mode(
     values: &[f32],
     mode: ExprCacheMode,
 ) -> Result<(), ExprBinError> {
-    let expected_values_len =
-        genes
-            .checked_mul(samples)
-            .ok_or_else(|| ExprBinError::SizeMismatch {
-                path: path.to_path_buf(),
-                expected: usize::MAX,
-                actual: values.len(),
-            })?;
-    if values.len() != expected_values_len {
-        return Err(ExprBinError::SizeMismatch {
-            path: path.to_path_buf(),
-            expected: expected_values_len,
-            actual: values.len(),
-        });
-    }
-
-    let file = File::create(path).map_err(|source| ExprBinError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
-
-    let mut header = [0u8; HEADER_LEN];
-    header[..8].copy_from_slice(MAGIC);
-    header[8..12].copy_from_slice(&VERSION.to_le_bytes());
-    header[12..16].copy_from_slice(&(genes as u32).to_le_bytes());
-    header[16..20].copy_from_slice(&(samples as u32).to_le_bytes());
-    header[20..24].copy_from_slice(&mode.to_flags().to_le_bytes());
-    write_all(&mut writer, &header, path)?;
-
-    let byte_len = values.len() * std::mem::size_of::<f32>();
-    // SAFETY: f32 is POD.
-    let value_bytes = unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, byte_len) };
-    write_all(&mut writer, value_bytes, path)?;
-
-    let file = writer.into_inner().map_err(|err| ExprBinError::Io {
-        path: path.to_path_buf(),
-        source: err.into_error(),
-    })?;
-    file.sync_all().map_err(|source| ExprBinError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-
-    Ok(())
+    write_expr_bin_with_metadata(
+        path,
+        &ExprBinWriteInput {
+            genes,
+            samples,
+            values,
+            mode,
+            ..Default::default()
+        },
+    )
 }
 
-#[inline]
-fn write_all<W: Write>(w: &mut W, data: &[u8], path: &Path) -> Result<(), ExprBinError> {
-    w.write_all(data).map_err(|source| ExprBinError::Io {
-        path: path.to_path_buf(),
-        source,
+/// Canonical placement of the v2 sections.
+struct Layout {
+    values_bytes: usize,
+    gene_names_offset: usize,
+    sample_names_offset: usize,
+    file_bytes: usize,
+}
+
+fn canonical_layout(
+    path: &Path,
+    values_len: usize,
+    gene_names_bytes: Option<usize>,
+    sample_names_bytes: Option<usize>,
+) -> Result<Layout, ExprBinError> {
+    let overflow = || format_error(path, "section layout overflows usize");
+    let values_bytes = values_len.checked_mul(4).ok_or_else(overflow)?;
+    let mut end = HEADER_LEN_V2
+        .checked_add(values_bytes)
+        .ok_or_else(overflow)?;
+    let mut place = |bytes: Option<usize>| -> Result<usize, ExprBinError> {
+        match bytes {
+            None => Ok(0),
+            Some(len) => {
+                let offset = end
+                    .checked_next_multiple_of(ALIGNMENT)
+                    .ok_or_else(overflow)?;
+                end = offset.checked_add(len).ok_or_else(overflow)?;
+                Ok(offset)
+            }
+        }
+    };
+    let gene_names_offset = place(gene_names_bytes)?;
+    let sample_names_offset = place(sample_names_bytes)?;
+    Ok(Layout {
+        values_bytes,
+        gene_names_offset,
+        sample_names_offset,
+        file_bytes: end,
     })
 }
 
+pub fn write_expr_bin_with_metadata(
+    path: &Path,
+    input: &ExprBinWriteInput<'_>,
+) -> Result<(), ExprBinError> {
+    let expected_values_len =
+        input
+            .genes
+            .checked_mul(input.samples)
+            .ok_or_else(|| ExprBinError::SizeMismatch {
+                path: path.to_path_buf(),
+                expected: usize::MAX,
+                actual: input.values.len(),
+            })?;
+    if input.values.len() != expected_values_len {
+        return Err(ExprBinError::SizeMismatch {
+            path: path.to_path_buf(),
+            expected: expected_values_len,
+            actual: input.values.len(),
+        });
+    }
+    let genes = u32::try_from(input.genes)
+        .map_err(|_| format_error(path, "genes exceeds the u32 range of the header"))?;
+    let samples = u32::try_from(input.samples)
+        .map_err(|_| format_error(path, "samples exceeds the u32 range of the header"))?;
+    input
+        .transform
+        .validate()
+        .map_err(|m| format_error(path, m))?;
+    validate_finite(path, input.values)?;
+
+    let gene_names = match input.gene_names {
+        Some(names) => {
+            if names.len() != input.genes {
+                return Err(format_error(path, "gene_names length must equal genes"));
+            }
+            Some(encode_string_table(names).map_err(|m| format_error(path, m))?)
+        }
+        None => None,
+    };
+    let sample_names = match input.sample_names {
+        Some(names) => {
+            if names.len() != input.samples {
+                return Err(format_error(path, "sample_names length must equal samples"));
+            }
+            validate_unique(path, names)?;
+            Some(encode_string_table(names).map_err(|m| format_error(path, m))?)
+        }
+        None => None,
+    };
+    let layout = canonical_layout(
+        path,
+        input.values.len(),
+        gene_names.as_ref().map(Vec::len),
+        sample_names.as_ref().map(Vec::len),
+    )?;
+
+    let tmp_path =
+        temp_sibling_path(path).ok_or_else(|| format_error(path, "cache path has no file name"))?;
+    replace_atomically(
+        path,
+        &tmp_path,
+        |tmp| {
+            write_file(
+                tmp,
+                path,
+                input,
+                genes,
+                samples,
+                gene_names.as_deref(),
+                sample_names.as_deref(),
+                &layout,
+            )
+        },
+        |source| ExprBinError::Io {
+            path: path.to_path_buf(),
+            source,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_file(
+    tmp_path: &Path,
+    path: &Path,
+    input: &ExprBinWriteInput<'_>,
+    genes: u32,
+    samples: u32,
+    gene_names: Option<&[u8]>,
+    sample_names: Option<&[u8]>,
+    layout: &Layout,
+) -> Result<(), ExprBinError> {
+    let io = |source| ExprBinError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = File::create(tmp_path).map_err(io)?;
+    file.set_len(layout.file_bytes as u64).map_err(io)?;
+    let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
+    let mut hasher = Crc64Ecma::new();
+
+    let mut sections: Vec<(usize, &[u8])> = vec![(HEADER_LEN_V2, le_bytes(input.values))];
+    if let Some(table) = gene_names {
+        sections.push((layout.gene_names_offset, table));
+    }
+    if let Some(table) = sample_names {
+        sections.push((layout.sample_names_offset, table));
+    }
+    let mut cursor = HEADER_LEN_V2;
+    for (offset, bytes) in sections {
+        debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
+        hasher.update(&ZERO_PAD[..offset - cursor]);
+        hasher.update(bytes);
+        write_at(&mut writer, offset, bytes).map_err(io)?;
+        cursor = offset + bytes.len();
+    }
+    debug_assert_eq!(cursor, layout.file_bytes);
+    let data_crc64 = hasher.finalize();
+
+    let mut header = [0u8; HEADER_LEN_V2];
+    header[..8].copy_from_slice(MAGIC);
+    write_u32(&mut header, 8, VERSION);
+    write_u32(&mut header, 12, genes);
+    write_u32(&mut header, 16, samples);
+    write_u32(&mut header, 20, input.mode.to_flags());
+    write_u32(&mut header, 24, input.transform.kind as u32);
+    write_u32(&mut header, 28, input.transform.log_base as u32);
+    write_f32(&mut header, 32, input.transform.scale_factor);
+    write_f32(&mut header, 36, input.transform.pseudocount);
+    write_u64(&mut header, 40, HEADER_LEN_V2 as u64);
+    write_u64(&mut header, 48, layout.values_bytes as u64);
+    write_u64(&mut header, 56, layout.gene_names_offset as u64);
+    write_u64(&mut header, 64, gene_names.map_or(0, |t| t.len()) as u64);
+    write_u64(&mut header, 72, layout.sample_names_offset as u64);
+    write_u64(&mut header, 80, sample_names.map_or(0, |t| t.len()) as u64);
+    write_u64(&mut header, 88, layout.file_bytes as u64);
+    write_u64(&mut header, 96, data_crc64);
+    let header_crc64 = crc64_ecma(&header);
+    write_u64(&mut header, 104, header_crc64);
+    write_at(&mut writer, 0, &header).map_err(io)?;
+
+    let file = writer.into_inner().map_err(|err| io(err.into_error()))?;
+    file.sync_all().map_err(io)
+}
+
 pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
-    let file = File::open(path).map_err(|source| ExprBinError::Io {
+    let io = |source| ExprBinError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    let metadata = file.metadata().map_err(|source| ExprBinError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if metadata.len() < HEADER_LEN as u64 {
+    };
+    let file = File::open(path).map_err(io)?;
+    let metadata = file.metadata().map_err(io)?;
+    if metadata.len() < HEADER_LEN_V1 as u64 {
         return Err(ExprBinError::Truncated {
             path: path.to_path_buf(),
         });
     }
 
-    let mmap = unsafe {
-        Mmap::map(&file).map_err(|source| ExprBinError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-    };
+    // SAFETY: read-only mapping; producers replace the file atomically.
+    let mmap = unsafe { Mmap::map(&file).map_err(io)? };
     #[cfg(unix)]
     {
         let _ = mmap.advise(memmap2::Advice::Sequential);
     }
 
-    let header = &mmap[..HEADER_LEN];
-    if &header[..8] != MAGIC {
+    if &mmap[..8] != MAGIC {
         return Err(ExprBinError::InvalidMagic {
             path: path.to_path_buf(),
         });
     }
-
-    let version = read_u32(header, 8);
-    if version != VERSION {
-        return Err(ExprBinError::UnsupportedVersion {
+    let version = read_u32(&mmap, 8);
+    match version {
+        1 => open_v1(path, mmap),
+        2 => open_v2(path, mmap),
+        other => Err(ExprBinError::UnsupportedVersion {
             path: path.to_path_buf(),
-            version,
-        });
+            version: other,
+        }),
     }
+}
 
+/// Legacy layout: 24-byte header followed directly by the values; no
+/// checksum, no transform, no names.
+fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
+    let header = &mmap[..HEADER_LEN_V1];
     let genes = read_u32(header, 12) as usize;
     let samples = read_u32(header, 16) as usize;
-    let mode = ExprCacheMode::from_flags(read_u32(header, 20));
+    let flags = read_u32(header, 20);
+    let mode = ExprCacheMode::from_flags(flags).unwrap_or(ExprCacheMode::Unknown);
 
     let values_len = genes
         .checked_mul(samples)
         .ok_or_else(|| ExprBinError::SizeMismatch {
             path: path.to_path_buf(),
             expected: usize::MAX,
-            actual: metadata.len() as usize,
+            actual: mmap.len(),
         })?;
-    let expected_bytes = HEADER_LEN + values_len * 4;
-    let actual_bytes = metadata.len() as usize;
-    if expected_bytes != actual_bytes {
+    let expected_bytes = HEADER_LEN_V1 + values_len * 4;
+    if expected_bytes != mmap.len() {
         return Err(ExprBinError::SizeMismatch {
             path: path.to_path_buf(),
             expected: expected_bytes,
-            actual: actual_bytes,
+            actual: mmap.len(),
         });
     }
 
     Ok(ExprBinMmap {
         mmap,
+        version: 1,
         genes,
         samples,
         mode,
+        transform: ExprTransform::UNKNOWN,
+        values_range: HEADER_LEN_V1..expected_bytes,
+        gene_names: None,
+        sample_names: None,
+        data_crc64: None,
     })
 }
 
-#[inline]
-fn read_u32(buf: &[u8], offset: usize) -> u32 {
-    let mut arr = [0u8; 4];
-    arr.copy_from_slice(&buf[offset..offset + 4]);
-    u32::from_le_bytes(arr)
+fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
+    if mmap.len() < HEADER_LEN_V2 {
+        return Err(ExprBinError::Truncated {
+            path: path.to_path_buf(),
+        });
+    }
+    let header = &mmap[..HEADER_LEN_V2];
+
+    let expected_header_crc = read_u64(header, 104);
+    let mut signed = [0u8; HEADER_LEN_V2];
+    signed.copy_from_slice(header);
+    signed[104..112].fill(0);
+    if crc64_ecma(&signed) != expected_header_crc {
+        return Err(format_error(path, "header_crc64 mismatch"));
+    }
+    if header[112..].iter().any(|&b| b != 0) {
+        return Err(format_error(path, "reserved header bytes must be zero"));
+    }
+
+    let genes = read_u32(header, 12) as usize;
+    let samples = read_u32(header, 16) as usize;
+    let flags = read_u32(header, 20);
+    if flags & !MODE_MASK != 0 {
+        return Err(format_error(path, "unknown flag bits set"));
+    }
+    let mode = ExprCacheMode::from_flags(flags)
+        .ok_or_else(|| format_error(path, "unknown expression cache mode"))?;
+    let transform = ExprTransform {
+        kind: ExprTransformKind::from_u32(read_u32(header, 24))
+            .ok_or_else(|| format_error(path, "unknown transform kind"))?,
+        log_base: LogBase::from_u32(read_u32(header, 28))
+            .ok_or_else(|| format_error(path, "unknown log base"))?,
+        scale_factor: read_f32(header, 32),
+        pseudocount: read_f32(header, 36),
+    };
+    transform.validate().map_err(|m| format_error(path, m))?;
+
+    let values_offset = read_u64(header, 40) as usize;
+    let values_bytes = read_u64(header, 48) as usize;
+    let gene_names_offset = read_u64(header, 56) as usize;
+    let gene_names_bytes = read_u64(header, 64) as usize;
+    let sample_names_offset = read_u64(header, 72) as usize;
+    let sample_names_bytes = read_u64(header, 80) as usize;
+    let file_bytes = read_u64(header, 88) as usize;
+
+    let values_len = genes
+        .checked_mul(samples)
+        .ok_or_else(|| format_error(path, "genes * samples overflows usize"))?;
+    let layout = canonical_layout(
+        path,
+        values_len,
+        (gene_names_bytes != 0).then_some(gene_names_bytes),
+        (sample_names_bytes != 0).then_some(sample_names_bytes),
+    )?;
+    let declared = [
+        ("values", values_offset, HEADER_LEN_V2),
+        ("gene_names", gene_names_offset, layout.gene_names_offset),
+        (
+            "sample_names",
+            sample_names_offset,
+            layout.sample_names_offset,
+        ),
+    ];
+    for (name, actual, expected) in declared {
+        if actual != expected {
+            return Err(format_error(
+                path,
+                format!("{name} offset {actual} violates canonical layout (expected {expected})"),
+            ));
+        }
+    }
+    if values_bytes != layout.values_bytes {
+        return Err(format_error(
+            path,
+            "values_bytes does not match genes * samples",
+        ));
+    }
+    if file_bytes != layout.file_bytes || file_bytes != mmap.len() {
+        return Err(ExprBinError::SizeMismatch {
+            path: path.to_path_buf(),
+            expected: layout.file_bytes,
+            actual: mmap.len(),
+        });
+    }
+
+    let expected_data_crc = read_u64(header, 96);
+    if crc64_ecma(&mmap[HEADER_LEN_V2..]) != expected_data_crc {
+        return Err(format_error(path, "data_crc64 mismatch"));
+    }
+
+    let values_range = check_range(&mmap, HEADER_LEN_V2, values_bytes, "values")
+        .map_err(|m| format_error(path, m))?;
+    // SAFETY: in bounds, 4-byte aligned (128), length is a multiple of 4.
+    let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
+    validate_finite(path, values)?;
+
+    let table = |offset: usize, bytes: usize, count: usize, name: &str| {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let r = check_range(&mmap, offset, bytes, name).map_err(|m| format_error(path, m))?;
+        parse_string_table(&mmap[r], Some(count), name)
+            .map(Some)
+            .map_err(|m| format_error(path, m))
+    };
+    let gene_names = table(gene_names_offset, gene_names_bytes, genes, "gene_names")?;
+    let sample_names = table(
+        sample_names_offset,
+        sample_names_bytes,
+        samples,
+        "sample_names",
+    )?;
+    if let Some(names) = &sample_names {
+        validate_unique(path, names)?;
+    }
+
+    Ok(ExprBinMmap {
+        mmap,
+        version: 2,
+        genes,
+        samples,
+        mode,
+        transform,
+        values_range,
+        gene_names,
+        sample_names,
+        data_crc64: Some(expected_data_crc),
+    })
+}
+
+/// Expression values must be finite: NaN or infinities would silently
+/// poison every downstream aggregate.
+fn validate_finite(path: &Path, values: &[f32]) -> Result<(), ExprBinError> {
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(format_error(path, "values must be finite"));
+    }
+    Ok(())
+}
+
+/// Column names are join keys and must be unique.
+fn validate_unique(path: &Path, names: &[String]) -> Result<(), ExprBinError> {
+    let mut seen = std::collections::HashSet::with_capacity(names.len());
+    for n in names {
+        if !seen.insert(n.as_str()) {
+            return Err(format_error(
+                path,
+                format!("sample_names must be unique: duplicate {n:?}"),
+            ));
+        }
+    }
+    Ok(())
 }

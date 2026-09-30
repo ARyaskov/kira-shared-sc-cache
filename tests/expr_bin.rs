@@ -1,4 +1,4 @@
-//! Round-trip and corruption tests for the expression cache.
+//! Round-trip, legacy and corruption tests for the expression cache.
 
 use std::fs::File;
 use std::io::Write;
@@ -6,8 +6,12 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use kira_shared_sc_cache::{
-    ExprBinError, ExprCacheMode, mmap_expr_bin, write_expr_bin, write_expr_bin_with_mode,
+    ExprBinError, ExprBinWriteInput, ExprCacheMode, ExprTransform, ExprTransformKind, LogBase,
+    crc64_ecma, mmap_expr_bin, write_expr_bin, write_expr_bin_with_metadata,
+    write_expr_bin_with_mode,
 };
+
+const HEADER_V2: usize = 128;
 
 fn temp_file(label: &str) -> PathBuf {
     let ts = SystemTime::now()
@@ -17,19 +21,46 @@ fn temp_file(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("kira_shared_expr_{label}_{ts}.bin"))
 }
 
+/// Recompute data_crc64 and header_crc64 after patching a v2 file in place.
+fn resign(bytes: &mut [u8]) {
+    let data_crc = crc64_ecma(&bytes[HEADER_V2..]);
+    bytes[96..104].copy_from_slice(&data_crc.to_le_bytes());
+    bytes[104..112].fill(0);
+    let header_crc = crc64_ecma(&bytes[..HEADER_V2]);
+    bytes[104..112].copy_from_slice(&header_crc.to_le_bytes());
+}
+
+fn write_legacy_v1(path: &std::path::Path, genes: u32, samples: u32, values: &[f32]) {
+    let mut file = File::create(path).unwrap();
+    file.write_all(b"KIRAMTX\0").unwrap();
+    file.write_all(&1u32.to_le_bytes()).unwrap();
+    file.write_all(&genes.to_le_bytes()).unwrap();
+    file.write_all(&samples.to_le_bytes()).unwrap();
+    file.write_all(&1u32.to_le_bytes()).unwrap(); // mode = Sample
+    for v in values {
+        file.write_all(&v.to_le_bytes()).unwrap();
+    }
+}
+
 #[test]
 fn roundtrip_legacy_writer_keeps_unknown_mode() {
-    let path = temp_file("legacy");
+    let path = temp_file("legacy_api");
     let values: Vec<f32> = (0..6).map(|i| i as f32 * 0.5).collect();
     write_expr_bin(&path, 2, 3, &values).expect("write");
 
     let view = mmap_expr_bin(&path).expect("mmap");
-    assert_eq!(view.genes, 2);
-    assert_eq!(view.samples, 3);
-    assert_eq!(view.mode, ExprCacheMode::Unknown);
+    assert_eq!(view.version(), 2);
+    assert_eq!(view.genes(), 2);
+    assert_eq!(view.samples(), 3);
+    assert_eq!(view.mode(), ExprCacheMode::Unknown);
+    assert_eq!(view.transform(), ExprTransform::UNKNOWN);
+    assert_eq!(view.gene_names(), None);
+    assert_eq!(view.sample_names(), None);
+    assert!(view.data_crc64().is_some());
     assert_eq!(view.values(), values.as_slice());
     assert_eq!(view.get(0, 0), 0.0);
     assert_eq!(view.get(1, 2), 2.5);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -43,9 +74,163 @@ fn roundtrip_each_mode() {
         let values = vec![1.0, 2.0, 3.0, 4.0];
         write_expr_bin_with_mode(&path, 2, 2, &values, mode).expect("write");
         let view = mmap_expr_bin(&path).expect("mmap");
-        assert_eq!(view.mode, mode);
+        assert_eq!(view.mode(), mode);
         assert_eq!(view.values(), values.as_slice());
+        let _ = std::fs::remove_file(&path);
     }
+}
+
+#[test]
+fn roundtrip_with_transform_and_names() {
+    let path = temp_file("meta");
+    let values = vec![0.0f32, 1.5, 2.25, 0.75, 3.0, 0.5];
+    let gene_names = vec!["MT-ND1".to_string(), "ATP5F1A".to_string()];
+    let sample_names = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+    write_expr_bin_with_metadata(
+        &path,
+        &ExprBinWriteInput {
+            genes: 2,
+            samples: 3,
+            values: &values,
+            mode: ExprCacheMode::Sample,
+            transform: ExprTransform::LOG1P_CP10K,
+            gene_names: Some(&gene_names),
+            sample_names: Some(&sample_names),
+        },
+    )
+    .expect("write");
+
+    let view = mmap_expr_bin(&path).expect("mmap");
+    assert_eq!(view.transform(), ExprTransform::LOG1P_CP10K);
+    assert_eq!(view.transform().kind, ExprTransformKind::LogNormalized);
+    assert_eq!(view.transform().log_base, LogBase::Natural);
+    assert_eq!(view.gene_names(), Some(gene_names.as_slice()));
+    assert_eq!(view.sample_names(), Some(sample_names.as_slice()));
+    assert_eq!(view.values(), values.as_slice());
+    assert_eq!(view.get(1, 1), 3.0);
+
+    // Only sample names, no gene names: layout must still be canonical.
+    write_expr_bin_with_metadata(
+        &path,
+        &ExprBinWriteInput {
+            genes: 2,
+            samples: 3,
+            values: &values,
+            sample_names: Some(&sample_names),
+            ..Default::default()
+        },
+    )
+    .expect("write");
+    let view = mmap_expr_bin(&path).expect("mmap");
+    assert_eq!(view.gene_names(), None);
+    assert_eq!(view.sample_names(), Some(sample_names.as_slice()));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn reads_legacy_version_1_file() {
+    let path = temp_file("v1");
+    let values = [1.0f32, 2.0, 3.0, 4.0];
+    write_legacy_v1(&path, 2, 2, &values);
+    let view = mmap_expr_bin(&path).expect("v1 must open");
+    assert_eq!(view.version(), 1);
+    assert_eq!(view.mode(), ExprCacheMode::Sample);
+    assert_eq!(view.transform(), ExprTransform::UNKNOWN);
+    assert_eq!(view.data_crc64(), None);
+    assert_eq!(view.values(), &values);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_inconsistent_transform_on_write() {
+    let path = temp_file("bad_transform");
+    let bad = [
+        ExprTransform {
+            kind: ExprTransformKind::LogNormalized,
+            scale_factor: 1e4,
+            pseudocount: 1.0,
+            log_base: LogBase::None,
+        },
+        ExprTransform {
+            kind: ExprTransformKind::RawCounts,
+            scale_factor: 1e4,
+            ..ExprTransform::RAW_COUNTS
+        },
+        ExprTransform {
+            scale_factor: f32::NAN,
+            ..ExprTransform::LOG1P_CPM
+        },
+        ExprTransform {
+            kind: ExprTransformKind::SizeFactorNormalized,
+            scale_factor: 1e6,
+            pseudocount: 1.0,
+            log_base: LogBase::None,
+        },
+    ];
+    for transform in bad {
+        let res = write_expr_bin_with_metadata(
+            &path,
+            &ExprBinWriteInput {
+                genes: 1,
+                samples: 1,
+                values: &[1.0],
+                transform,
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(res, Err(ExprBinError::Format { .. })),
+            "{transform:?} must be rejected"
+        );
+    }
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_non_finite_values_and_bad_names_on_write() {
+    let path = temp_file("bad_values");
+    let nan = write_expr_bin(&path, 1, 2, &[1.0, f32::NAN]);
+    assert!(matches!(nan, Err(ExprBinError::Format { .. })));
+
+    let names = vec!["a".to_string()];
+    let short = write_expr_bin_with_metadata(
+        &path,
+        &ExprBinWriteInput {
+            genes: 2,
+            samples: 1,
+            values: &[1.0, 2.0],
+            gene_names: Some(&names),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(short, Err(ExprBinError::Format { .. })));
+
+    let dup = vec!["s".to_string(), "s".to_string()];
+    let dup_res = write_expr_bin_with_metadata(
+        &path,
+        &ExprBinWriteInput {
+            genes: 1,
+            samples: 2,
+            values: &[1.0, 2.0],
+            sample_names: Some(&dup),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(dup_res, Err(ExprBinError::Format { .. })));
+    assert!(!path.exists());
+}
+
+#[test]
+fn rejects_dimensions_beyond_u32() {
+    let path = temp_file("u32");
+    let res = write_expr_bin(&path, 1usize << 33, 0, &[]);
+    match res {
+        Err(ExprBinError::Format { message, .. }) => {
+            assert!(message.contains("u32"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    assert!(!path.exists());
 }
 
 #[test]
@@ -53,9 +238,7 @@ fn size_mismatch_at_write() {
     let path = temp_file("size_w");
     // Declared dims 3x3 but values has 4 entries.
     let err = write_expr_bin(&path, 3, 3, &[1.0, 2.0, 3.0, 4.0]).unwrap_err();
-    matches!(err, ExprBinError::SizeMismatch { .. })
-        .then_some(())
-        .expect("expected SizeMismatch");
+    assert!(matches!(err, ExprBinError::SizeMismatch { .. }));
 }
 
 #[test]
@@ -66,9 +249,7 @@ fn truncated_file_is_detected() {
     drop(file);
 
     let err = mmap_expr_bin(&path).unwrap_err();
-    matches!(err, ExprBinError::Truncated { .. })
-        .then_some(())
-        .expect("expected Truncated");
+    assert!(matches!(err, ExprBinError::Truncated { .. }));
 }
 
 #[test]
@@ -76,16 +257,11 @@ fn invalid_magic_is_rejected() {
     let path = temp_file("magic");
     let mut file = File::create(&path).unwrap();
     file.write_all(b"BADMAGIC").unwrap();
-    file.write_all(&1u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
+    file.write_all(&[0u8; 16]).unwrap();
     drop(file);
 
     let err = mmap_expr_bin(&path).unwrap_err();
-    matches!(err, ExprBinError::InvalidMagic { .. })
-        .then_some(())
-        .expect("expected InvalidMagic");
+    assert!(matches!(err, ExprBinError::InvalidMagic { .. }));
 }
 
 #[test]
@@ -94,31 +270,76 @@ fn unsupported_version_is_rejected() {
     let mut file = File::create(&path).unwrap();
     file.write_all(b"KIRAMTX\0").unwrap();
     file.write_all(&99u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
+    file.write_all(&[0u8; 12]).unwrap();
     drop(file);
 
     let err = mmap_expr_bin(&path).unwrap_err();
-    matches!(err, ExprBinError::UnsupportedVersion { version: 99, .. })
-        .then_some(())
-        .expect("expected UnsupportedVersion(99)");
+    assert!(matches!(
+        err,
+        ExprBinError::UnsupportedVersion { version: 99, .. }
+    ));
 }
 
 #[test]
-fn size_mismatch_on_read() {
+fn size_mismatch_on_read_for_legacy_v1() {
     let path = temp_file("size_r");
     // Header says 2x2 (= 16 bytes of f32) but body is empty.
-    let mut file = File::create(&path).unwrap();
-    file.write_all(b"KIRAMTX\0").unwrap();
-    file.write_all(&1u32.to_le_bytes()).unwrap();
-    file.write_all(&2u32.to_le_bytes()).unwrap();
-    file.write_all(&2u32.to_le_bytes()).unwrap();
-    file.write_all(&0u32.to_le_bytes()).unwrap();
-    drop(file);
-
+    write_legacy_v1(&path, 2, 2, &[]);
     let err = mmap_expr_bin(&path).unwrap_err();
-    matches!(err, ExprBinError::SizeMismatch { .. })
-        .then_some(())
-        .expect("expected SizeMismatch on read");
+    assert!(matches!(err, ExprBinError::SizeMismatch { .. }));
+}
+
+#[test]
+fn corrupted_payload_and_header_are_rejected() {
+    let path = temp_file("crc");
+    write_expr_bin(&path, 1, 2, &[1.0, 2.0]).expect("write");
+    let original = std::fs::read(&path).unwrap();
+
+    // Payload corruption without re-signing: data_crc64 mismatch.
+    let mut bytes = original.clone();
+    let last = bytes.len() - 4;
+    bytes[last..].copy_from_slice(&5.0f32.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_expr_bin(&path) {
+        Err(ExprBinError::Format { message, .. }) => {
+            assert!(message.contains("data_crc64"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+
+    // Header field corruption: header_crc64 mismatch.
+    let mut bytes = original.clone();
+    bytes[24..28].copy_from_slice(&1u32.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_expr_bin(&path) {
+        Err(ExprBinError::Format { message, .. }) => {
+            assert!(message.contains("header_crc64"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+
+    // Re-signed NaN payload: rejected by the finiteness check.
+    let mut bytes = original.clone();
+    bytes[last..].copy_from_slice(&f32::NAN.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_expr_bin(&path) {
+        Err(ExprBinError::Format { message, .. }) => {
+            assert!(message.contains("finite"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+
+    // Re-signed inconsistent transform: rejected by descriptor validation.
+    let mut bytes = original;
+    bytes[24..28].copy_from_slice(&3u32.to_le_bytes()); // LogNormalized, log_base None
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_expr_bin(&path) {
+        Err(ExprBinError::Format { message, .. }) => {
+            assert!(message.contains("log_base"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
 }

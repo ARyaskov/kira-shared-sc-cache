@@ -1,4 +1,4 @@
-# Kira Shared Cache File Specification (`kira-organelle.bin`)
+# Kira Shared Cache File Specification (`kira-organelle.bin`, `expr.bin`)
 
 ## 1. Scope
 
@@ -222,3 +222,72 @@ Well-known names:
 For the velocity layers `spliced + unspliced + ambiguous` SHOULD equal
 `values_u32` at every position; `values_u32` stays the authoritative raw
 count matrix.
+
+## 6. `expr.bin` (dense expression cache)
+
+`expr.bin` stores a dense, row-major `genes x samples` `f32` matrix that a
+pipeline has already prepared (per-sample, per-cluster or per-cell
+aggregates). Format version **2**; version 1 files are read as legacy.
+
+### 6.1 Header v2 (128 bytes)
+
+```c
+struct ExprHeaderV2 {
+  u8  magic[8];             // "KIRAMTX\0"
+  u32 version;              // 2
+  u32 genes;                // rows
+  u32 samples;              // columns
+  u32 flags;                // low byte = mode: 0 unknown, 1 sample, 2 cluster, 3 cell; other bits 0
+  u32 transform_kind;       // 0 unknown, 1 raw counts, 2 size-factor normalized, 3 log normalized, 4 scaled
+  u32 log_base;             // 0 none, 1 natural, 2 log2, 10 log10
+  f32 scale_factor;         // target column sum (1e4 = CP10K, 1e6 = CPM); 0 = unspecified / n.a.
+  f32 pseudocount;          // added before the log (1 for log1p); 0 = n.a.
+  u64 values_offset;        // 128
+  u64 values_bytes;         // genes * samples * 4
+  u64 gene_names_offset;    // 0 if absent
+  u64 gene_names_bytes;     // 0 if absent
+  u64 sample_names_offset;  // 0 if absent
+  u64 sample_names_bytes;   // 0 if absent
+  u64 file_bytes;
+  u64 data_crc64;           // CRC-64/ECMA-182 of [128, file_bytes)
+  u64 header_crc64;         // CRC-64/ECMA-182 of the header with this field zeroed
+  u8  reserved[16];         // zero
+};
+```
+
+Layout is canonical: `values` start at 128; `gene_names` (string table,
+`genes` entries) and `sample_names` (string table, `samples` entries, unique)
+follow in that order, each present table starting at the previous end
+rounded up to 64 bytes; `file_bytes` is the end of the last section. Readers
+recompute the layout and reject deviations, verify both checksums, and
+require every value to be finite.
+
+Transform descriptor consistency rules (validated on write and read):
+
+| kind | scale_factor | pseudocount | log_base |
+| --- | --- | --- | --- |
+| unknown, raw counts, scaled | 0 | 0 | none |
+| size-factor normalized | >= 0 | 0 | none |
+| log normalized | >= 0 | >= 0 | natural / log2 / log10 |
+
+Consumers MUST NOT apply a second normalization or log transform to a matrix
+whose descriptor says it is already normalized, and MUST NOT compare values
+across files whose descriptors differ.
+
+Writers replace the file atomically (temporary sibling + rename), as for
+`kira-organelle.bin`.
+
+### 6.2 Legacy version 1
+
+```c
+struct ExprHeaderV1 {
+  u8  magic[8];   // "KIRAMTX\0"
+  u32 version;    // 1
+  u32 genes;
+  u32 samples;
+  u32 flags;      // low byte = mode
+};
+```
+
+Values follow immediately at offset 24. No checksum, no transform descriptor
+(reported as unknown), no names.

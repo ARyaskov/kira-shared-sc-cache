@@ -98,6 +98,11 @@ pub(crate) fn write_u64(buf: &mut [u8], offset: usize, value: u64) {
 }
 
 #[inline]
+pub(crate) fn write_f32(buf: &mut [u8], offset: usize, value: f32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[inline]
 pub(crate) fn read_u16(buf: &[u8], offset: usize) -> u16 {
     let mut arr = [0u8; 2];
     arr.copy_from_slice(&buf[offset..offset + 2]);
@@ -116,4 +121,11 @@ pub(crate) fn read_u64(buf: &[u8], offset: usize) -> u64 {
     let mut arr = [0u8; 8];
     arr.copy_from_slice(&buf[offset..offset + 8]);
     u64::from_le_bytes(arr)
+}
+
+#[inline]
+pub(crate) fn read_f32(buf: &[u8], offset: usize) -> f32 {
+    let mut arr = [0u8; 4];
+    arr.copy_from_slice(&buf[offset..offset + 4]);
+    f32::from_le_bytes(arr)
 }

@@ -13,8 +13,8 @@ pub use blocks::{
 };
 pub use crc64::{Crc64Ecma, crc64_ecma};
 pub use expr_bin::{
-    ExprBinError, ExprBinMmap, ExprCacheMode, mmap_expr_bin, write_expr_bin,
-    write_expr_bin_with_mode,
+    ExprBinError, ExprBinMmap, ExprBinWriteInput, ExprCacheMode, ExprTransform, ExprTransformKind,
+    LogBase, mmap_expr_bin, write_expr_bin, write_expr_bin_with_metadata, write_expr_bin_with_mode,
 };
 pub use naming::{SHARED_CACHE_BASENAME, resolve_shared_cache_filename};
 pub use organelle_bin::{

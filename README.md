@@ -13,8 +13,11 @@ This crate is intended for reuse across Kira tools (`kira-organelle`, `kira-mito
 
 - Deterministic binary layout and strict validation.
 - Memory-mapped readers for fast startup and low overhead.
-- Header and payload integrity checks (CRC-64/ECMA-182) for `kira-organelle.bin`.
-- Atomic writes (temporary sibling file + rename): consumers never see a torn cache.
+- Header and payload integrity checks (CRC-64/ECMA-182) for both formats.
+- Feature identity (Ensembl IDs, feature types), provenance, verified per-cell/per-gene
+  statistics and named layers (spliced/unspliced, ambient-corrected) in `kira-organelle.bin`.
+- Transform descriptor and axis names in `expr.bin`.
+- Atomic writes (temporary sibling file + rename) for both formats: consumers never see a torn cache.
 - Unified cache naming helper for prefixed and non-prefixed datasets.
 - Stable Rust API (edition 2024, Rust 1.95+).
 
@@ -42,8 +45,11 @@ use kira_shared_sc_cache::{
 
     // expr.bin
     ExprCacheMode,
+    ExprTransform, ExprTransformKind, LogBase,
+    ExprBinWriteInput,
     write_expr_bin,
     write_expr_bin_with_mode,
+    write_expr_bin_with_metadata,
     mmap_expr_bin,
 };
 ```
@@ -214,40 +220,63 @@ Use `read_shared_cache_owned` when you need owned vectors detached from mmap lif
 
 ## `expr.bin`
 
+Dense row-major `genes x samples` `f32` matrix (format v2). The file records
+which transformation produced the values, so a consumer can refuse to
+log-normalize twice or to mix CPM with CP10K.
+
 ### Write
 
 ```rust
 use std::path::Path;
-use kira_shared_sc_cache::{write_expr_bin_with_mode, ExprCacheMode};
+use kira_shared_sc_cache::{
+    ExprBinWriteInput, ExprCacheMode, ExprTransform, write_expr_bin_with_metadata,
+};
 
 fn write_expr(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let genes = 2;
-    let samples = 3;
+    let gene_names = vec!["MT-ND1".to_string(), "ATP5F1A".to_string()];
+    let sample_names = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
     let values = vec![
         0.1_f32, 0.2, 0.3,  // gene 0 over samples
         1.1_f32, 1.2, 1.3,  // gene 1 over samples
     ];
 
-    write_expr_bin_with_mode(path, genes, samples, &values, ExprCacheMode::Sample)?;
+    write_expr_bin_with_metadata(path, &ExprBinWriteInput {
+        genes: 2,
+        samples: 3,
+        values: &values,
+        mode: ExprCacheMode::Sample,
+        transform: ExprTransform::LOG1P_CP10K, // ln(1 + 1e4 * count / column_sum)
+        gene_names: Some(&gene_names),
+        sample_names: Some(&sample_names),
+    })?;
     Ok(())
 }
 ```
+
+`write_expr_bin` and `write_expr_bin_with_mode` are kept for callers without
+metadata; they record the transform as unknown.
 
 ### Read
 
 ```rust
 use std::path::Path;
-use kira_shared_sc_cache::mmap_expr_bin;
+use kira_shared_sc_cache::{ExprTransformKind, mmap_expr_bin};
 
 fn read_expr(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let expr = mmap_expr_bin(path)?;
 
-    let genes = expr.genes;
-    let samples = expr.samples;
-    let mode = expr.mode;
+    let genes = expr.genes();
+    let samples = expr.samples();
+    let mode = expr.mode();
     let first = expr.get(0, 0);
 
-    let _ = (genes, samples, mode, first, expr.values());
+    // Refuse to normalize twice.
+    if expr.transform().kind == ExprTransformKind::LogNormalized {
+        // values are already log-normalized
+    }
+    let names = (expr.gene_names(), expr.sample_names()); // None for legacy files
+
+    let _ = (genes, samples, mode, first, names, expr.values());
     Ok(())
 }
 ```
