@@ -43,9 +43,18 @@ The file is composed of:
      column equals the number of detected genes in that cell
 5. Optional blocks (reserved, zero in v1)
 
-All header offsets are absolute from file start. A zero-length section (for
-example `row_idx` and `values_u32` when `nnz == 0`) is still assigned an
-aligned offset, which may coincide with `file_bytes`; readers MUST accept it.
+All header offsets are absolute from file start.
+
+The section placement is normative. Each section starts at the end of the
+previous section rounded up to the next multiple of 64 bytes, in the order
+listed above, starting from `header_size`; `file_bytes` equals the end of
+`values_u32`. Padding bytes are zero. Readers MUST recompute this layout from
+`n_cells`, `nnz`, `genes_table_bytes` and `barcodes_table_bytes` and reject a
+file whose header offsets differ (overlapping, reordered or gapped sections).
+
+A zero-length section (for example `row_idx` and `values_u32` when
+`nnz == 0`) is still assigned an aligned offset, which may coincide with
+`file_bytes`; readers MUST accept it.
 
 ## 4. Header (v1, 256 bytes)
 

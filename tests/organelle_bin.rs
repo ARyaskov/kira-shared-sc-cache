@@ -49,11 +49,11 @@ fn roundtrip_mmap() {
     .expect("write");
 
     let view = mmap_shared_cache(&path).expect("mmap");
-    assert_eq!(view.n_genes, 3);
-    assert_eq!(view.n_cells, 2);
-    assert_eq!(view.nnz, 4);
-    assert_eq!(view.genes, genes);
-    assert_eq!(view.barcodes, barcodes);
+    assert_eq!(view.n_genes(), 3);
+    assert_eq!(view.n_cells(), 2);
+    assert_eq!(view.nnz(), 4);
+    assert_eq!(view.genes(), genes.as_slice());
+    assert_eq!(view.barcodes(), barcodes.as_slice());
     assert_eq!(view.col_ptr(), col_ptr.as_slice());
     assert_eq!(view.row_idx(), row_idx.as_slice());
     assert_eq!(view.values_u32(), values.as_slice());
@@ -221,9 +221,9 @@ fn roundtrip(label: &str, genes: &[String], barcodes: &[String], col_ptr: &[u64]
     )
     .expect("write");
     let view = mmap_shared_cache(&path).expect("mmap");
-    assert_eq!(view.n_genes, genes.len());
-    assert_eq!(view.n_cells, barcodes.len());
-    assert_eq!(view.nnz, 0);
+    assert_eq!(view.n_genes(), genes.len());
+    assert_eq!(view.n_cells(), barcodes.len());
+    assert_eq!(view.nnz(), 0);
     assert_eq!(view.col_ptr(), col_ptr);
     assert!(view.row_idx().is_empty());
     assert!(view.values_u32().is_empty());
@@ -295,6 +295,44 @@ fn rejects_explicit_zero_value_on_read() {
     match mmap_shared_cache(&path) {
         Err(SharedCacheError::Format { message, .. }) => {
             assert!(message.contains("explicit zeros"), "unexpected: {message}");
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_overlapping_sections_with_valid_header_crc() {
+    let path = temp_file("overlap");
+    let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+    write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &col_ptr,
+            row_idx: &row_idx,
+            values_u32: &values,
+        },
+    )
+    .expect("write");
+
+    // Point values_u32 at the row_idx section and re-sign the header, so only
+    // the canonical-layout check can catch the overlap.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let row_idx_offset = u64::from_le_bytes(bytes[80..88].try_into().unwrap());
+    bytes[88..96].copy_from_slice(&row_idx_offset.to_le_bytes());
+    bytes[120..128].fill(0);
+    let crc = crc64_ecma(&bytes[..256]);
+    bytes[120..128].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, &bytes).unwrap();
+
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(
+                message.contains("canonical layout"),
+                "unexpected: {message}"
+            );
         }
         other => panic!("expected Format error, got {other:?}"),
     }

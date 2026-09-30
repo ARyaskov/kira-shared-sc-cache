@@ -85,13 +85,15 @@ use kira_shared_sc_cache::mmap_shared_cache;
 fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let cache = mmap_shared_cache(path)?;
 
-    let n_genes = cache.n_genes;
-    let n_cells = cache.n_cells;
+    let n_genes = cache.n_genes();
+    let n_cells = cache.n_cells();
+    let genes = cache.genes();
+    let barcodes = cache.barcodes();
     let col_ptr = cache.col_ptr();
     let row_idx = cache.row_idx();
     let values = cache.values_u32();
 
-    let _ = (n_genes, n_cells, col_ptr, row_idx, values);
+    let _ = (n_genes, n_cells, genes, barcodes, col_ptr, row_idx, values);
     Ok(())
 }
 ```

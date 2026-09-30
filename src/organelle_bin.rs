@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
@@ -26,41 +27,89 @@ pub enum SharedCacheError {
     Format { path: PathBuf, message: String },
 }
 
+/// Memory-mapped, validated view of a `kira-organelle.bin` file.
+///
+/// All fields are private: the zero-copy accessors below build slices from
+/// byte ranges that were validated once in [`mmap_shared_cache`], so the
+/// invariants cannot be broken after construction.
 #[derive(Debug)]
 pub struct SharedCacheMmap {
     mmap: Mmap,
-    pub n_genes: usize,
-    pub n_cells: usize,
-    pub nnz: usize,
-    pub genes: Vec<String>,
-    pub barcodes: Vec<String>,
-    col_ptr_offset: usize,
-    row_idx_offset: usize,
-    values_u32_offset: usize,
+    n_genes: usize,
+    n_cells: usize,
+    nnz: usize,
+    genes: Vec<String>,
+    barcodes: Vec<String>,
+    col_ptr_range: Range<usize>,
+    row_idx_range: Range<usize>,
+    values_u32_range: Range<usize>,
 }
 
 impl SharedCacheMmap {
+    /// Number of genes (matrix rows).
+    pub fn n_genes(&self) -> usize {
+        self.n_genes
+    }
+
+    /// Number of cells (matrix columns).
+    pub fn n_cells(&self) -> usize {
+        self.n_cells
+    }
+
+    /// Number of structural non-zeros.
+    pub fn nnz(&self) -> usize {
+        self.nnz
+    }
+
+    /// Gene identifiers, one per row.
+    pub fn genes(&self) -> &[String] {
+        &self.genes
+    }
+
+    /// Cell barcodes, one per column.
+    pub fn barcodes(&self) -> &[String] {
+        &self.barcodes
+    }
+
+    /// CSC column pointers, `n_cells + 1` entries.
     pub fn col_ptr(&self) -> &[u64] {
-        let len = self.n_cells + 1;
-        let bytes = &self.mmap[self.col_ptr_offset..self.col_ptr_offset + len * 8];
-        debug_assert_eq!((bytes.as_ptr() as usize) % std::mem::align_of::<u64>(), 0);
-        // SAFETY: 64-byte section alignment guarantees u64 alignment; bounds
-        // validated in mmap_shared_cache.
-        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u64, len) }
+        // SAFETY: the range was bounds-checked against the mapping and starts
+        // on a 64-byte boundary (canonical layout), so it is in bounds and
+        // u64-aligned; private fields keep the invariant after construction.
+        unsafe { section_slice::<u64>(&self.mmap, &self.col_ptr_range) }
     }
 
+    /// CSC row indices, `nnz` entries.
     pub fn row_idx(&self) -> &[u32] {
-        let bytes = &self.mmap[self.row_idx_offset..self.row_idx_offset + self.nnz * 4];
-        debug_assert_eq!((bytes.as_ptr() as usize) % std::mem::align_of::<u32>(), 0);
-        // SAFETY: see col_ptr.
-        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, self.nnz) }
+        // SAFETY: see `col_ptr`.
+        unsafe { section_slice::<u32>(&self.mmap, &self.row_idx_range) }
     }
 
+    /// Raw UMI counts, `nnz` entries, parallel to `row_idx`.
     pub fn values_u32(&self) -> &[u32] {
-        let bytes = &self.mmap[self.values_u32_offset..self.values_u32_offset + self.nnz * 4];
-        debug_assert_eq!((bytes.as_ptr() as usize) % std::mem::align_of::<u32>(), 0);
-        // SAFETY: see col_ptr.
-        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, self.nnz) }
+        // SAFETY: see `col_ptr`.
+        unsafe { section_slice::<u32>(&self.mmap, &self.values_u32_range) }
+    }
+}
+
+/// Reinterpret a validated byte range of the mapping as a `&[T]` slice.
+///
+/// # Safety
+///
+/// `range` must lie inside `mmap`, start on an `align_of::<T>()` boundary
+/// and have a length that is a multiple of `size_of::<T>()`. `T` must be a
+/// plain-old-data integer type whose in-memory layout equals the on-disk
+/// little-endian layout (this crate compiles only on little-endian hosts).
+unsafe fn section_slice<'a, T>(mmap: &'a Mmap, range: &Range<usize>) -> &'a [T] {
+    let bytes = &mmap[range.clone()];
+    debug_assert_eq!((bytes.as_ptr() as usize) % std::mem::align_of::<T>(), 0);
+    debug_assert_eq!(bytes.len() % std::mem::size_of::<T>(), 0);
+    // SAFETY: guaranteed by the caller contract above.
+    unsafe {
+        std::slice::from_raw_parts(
+            bytes.as_ptr().cast::<T>(),
+            bytes.len() / std::mem::size_of::<T>(),
+        )
     }
 }
 
@@ -147,10 +196,37 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     let row_idx_offset = read_u64(header, 80) as usize;
     let values_u32_offset = read_u64(header, 88) as usize;
 
+    let layout = canonical_layout(path, n_cells, nnz, genes_table_bytes, barcodes_table_bytes)?;
+    let declared = [
+        ("genes_table", genes_table_offset, layout.genes_table_offset),
+        (
+            "barcodes_table",
+            barcodes_table_offset,
+            layout.barcodes_table_offset,
+        ),
+        ("col_ptr", col_ptr_offset, layout.col_ptr_offset),
+        ("row_idx", row_idx_offset, layout.row_idx_offset),
+        ("values_u32", values_u32_offset, layout.values_u32_offset),
+    ];
+    for (name, actual, expected) in declared {
+        if actual != expected {
+            return Err(format_error(
+                path,
+                &format!("{name} offset {actual} violates canonical layout (expected {expected})"),
+            ));
+        }
+    }
+    if layout.file_bytes != mmap.len() {
+        return Err(format_error(
+            path,
+            "file_bytes does not match canonical section layout",
+        ));
+    }
+
     let genes = parse_string_table(
         path,
         &mmap,
-        genes_table_offset,
+        layout.genes_table_offset,
         genes_table_bytes,
         n_genes,
         "genes",
@@ -158,41 +234,39 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     let barcodes = parse_string_table(
         path,
         &mmap,
-        barcodes_table_offset,
+        layout.barcodes_table_offset,
         barcodes_table_bytes,
         n_cells,
         "barcodes",
     )?;
 
-    let col_ptr_bytes = (n_cells + 1)
-        .checked_mul(8)
-        .ok_or_else(|| format_error(path, "col_ptr length overflow"))?;
-    let row_idx_bytes = nnz
-        .checked_mul(4)
-        .ok_or_else(|| format_error(path, "row_idx length overflow"))?;
-    let values_bytes = nnz
-        .checked_mul(4)
-        .ok_or_else(|| format_error(path, "values_u32 length overflow"))?;
+    let col_ptr_range = check_range(
+        path,
+        &mmap,
+        layout.col_ptr_offset,
+        layout.col_ptr_bytes,
+        "col_ptr",
+    )?;
+    let row_idx_range = check_range(
+        path,
+        &mmap,
+        layout.row_idx_offset,
+        layout.row_idx_bytes,
+        "row_idx",
+    )?;
+    let values_u32_range = check_range(
+        path,
+        &mmap,
+        layout.values_u32_offset,
+        layout.values_u32_bytes,
+        "values_u32",
+    )?;
 
-    check_range(path, &mmap, col_ptr_offset, col_ptr_bytes, "col_ptr")?;
-    check_range(path, &mmap, row_idx_offset, row_idx_bytes, "row_idx")?;
-    check_range(path, &mmap, values_u32_offset, values_bytes, "values_u32")?;
-
-    let col_ptr = {
-        let bytes = &mmap[col_ptr_offset..col_ptr_offset + col_ptr_bytes];
-        // SAFETY: checked range and alignment invariants in validate_header/check_range.
-        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u64, n_cells + 1) }
-    };
-    let row_idx = {
-        let bytes = &mmap[row_idx_offset..row_idx_offset + row_idx_bytes];
-        // SAFETY: checked range and alignment invariants in validate_header/check_range.
-        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, nnz) }
-    };
-    let values_u32 = {
-        let bytes = &mmap[values_u32_offset..values_u32_offset + values_bytes];
-        // SAFETY: checked range and alignment invariants in validate_header/check_range.
-        unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const u32, nnz) }
-    };
+    // SAFETY: ranges are in bounds, 64-byte aligned (canonical layout) and
+    // sized as exact multiples of the element width.
+    let col_ptr = unsafe { section_slice::<u64>(&mmap, &col_ptr_range) };
+    let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
+    let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
     validate_csc(path, col_ptr, row_idx, n_genes, nnz)?;
     validate_values(path, values_u32)?;
 
@@ -203,9 +277,9 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         nnz,
         genes,
         barcodes,
-        col_ptr_offset,
-        row_idx_offset,
-        values_u32_offset,
+        col_ptr_range,
+        row_idx_range,
+        values_u32_range,
     })
 }
 
@@ -229,16 +303,15 @@ pub fn write_shared_cache(
     let genes_table = encode_string_table(path, input.genes)?;
     let barcodes_table = encode_string_table(path, input.barcodes)?;
 
-    let genes_table_offset = HEADER_SIZE.next_multiple_of(ALIGNMENT);
-    let barcodes_table_offset =
-        (genes_table_offset + genes_table.len()).next_multiple_of(ALIGNMENT);
-    let col_ptr_offset = (barcodes_table_offset + barcodes_table.len()).next_multiple_of(ALIGNMENT);
-    let col_ptr_bytes = input.col_ptr.len() * 8;
-    let row_idx_offset = (col_ptr_offset + col_ptr_bytes).next_multiple_of(ALIGNMENT);
-    let row_idx_bytes = input.row_idx.len() * 4;
-    let values_u32_offset = (row_idx_offset + row_idx_bytes).next_multiple_of(ALIGNMENT);
-    let values_u32_bytes = input.values_u32.len() * 4;
-    let file_bytes = values_u32_offset + values_u32_bytes;
+    let SectionLayout {
+        genes_table_offset,
+        barcodes_table_offset,
+        col_ptr_offset,
+        row_idx_offset,
+        values_u32_offset,
+        file_bytes,
+        ..
+    } = canonical_layout(path, n_cells, nnz, genes_table.len(), barcodes_table.len())?;
 
     let mut header = [0u8; HEADER_SIZE];
     header[0..4].copy_from_slice(MAGIC);
@@ -336,24 +409,69 @@ fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), Sh
         return Err(format_error(path, "header_crc64 mismatch"));
     }
 
-    for offset in [
-        read_u64(header, 40) as usize,
-        read_u64(header, 56) as usize,
-        read_u64(header, 72) as usize,
-        read_u64(header, 80) as usize,
-        read_u64(header, 88) as usize,
-    ] {
-        if offset % ALIGNMENT != 0 {
-            return Err(format_error(path, "section offset is not 64-byte aligned"));
-        }
-        // A zero-length section (e.g. `row_idx` when nnz == 0) may legitimately
-        // start exactly at end-of-file; `check_range` bounds the section length.
-        if offset > file_len {
-            return Err(format_error(path, "section offset out of bounds"));
-        }
-    }
-
+    // Section placement is verified against the canonical layout by the caller.
     Ok(())
+}
+
+/// Absolute byte offsets of every section, derived from section sizes alone.
+///
+/// The layout is normative (see CACHE_FILE.md §3): writer and reader share
+/// this function, so overlapping, reordered or padded-out sections are
+/// rejected on read. A zero-length trailing section may start at `file_bytes`.
+struct SectionLayout {
+    genes_table_offset: usize,
+    barcodes_table_offset: usize,
+    col_ptr_offset: usize,
+    col_ptr_bytes: usize,
+    row_idx_offset: usize,
+    row_idx_bytes: usize,
+    values_u32_offset: usize,
+    values_u32_bytes: usize,
+    file_bytes: usize,
+}
+
+fn canonical_layout(
+    path: &Path,
+    n_cells: usize,
+    nnz: usize,
+    genes_table_bytes: usize,
+    barcodes_table_bytes: usize,
+) -> Result<SectionLayout, SharedCacheError> {
+    let overflow = || format_error(path, "section layout overflows usize");
+    let aligned_end = |offset: usize, len: usize| {
+        offset
+            .checked_add(len)
+            .and_then(|end| end.checked_next_multiple_of(ALIGNMENT))
+            .ok_or_else(overflow)
+    };
+
+    let col_ptr_bytes = n_cells
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(overflow)?;
+    let row_idx_bytes = nnz.checked_mul(4).ok_or_else(overflow)?;
+    let values_u32_bytes = row_idx_bytes;
+
+    let genes_table_offset = aligned_end(0, HEADER_SIZE)?;
+    let barcodes_table_offset = aligned_end(genes_table_offset, genes_table_bytes)?;
+    let col_ptr_offset = aligned_end(barcodes_table_offset, barcodes_table_bytes)?;
+    let row_idx_offset = aligned_end(col_ptr_offset, col_ptr_bytes)?;
+    let values_u32_offset = aligned_end(row_idx_offset, row_idx_bytes)?;
+    let file_bytes = values_u32_offset
+        .checked_add(values_u32_bytes)
+        .ok_or_else(overflow)?;
+
+    Ok(SectionLayout {
+        genes_table_offset,
+        barcodes_table_offset,
+        col_ptr_offset,
+        col_ptr_bytes,
+        row_idx_offset,
+        row_idx_bytes,
+        values_u32_offset,
+        values_u32_bytes,
+        file_bytes,
+    })
 }
 
 fn validate_csc(
@@ -503,7 +621,7 @@ fn check_range(
     offset: usize,
     len: usize,
     field_name: &str,
-) -> Result<(), SharedCacheError> {
+) -> Result<Range<usize>, SharedCacheError> {
     let end = offset
         .checked_add(len)
         .ok_or_else(|| format_error(path, &format!("{field_name} range overflow")))?;
@@ -513,7 +631,7 @@ fn check_range(
             &format!("{field_name} section out of bounds"),
         ));
     }
-    Ok(())
+    Ok(offset..end)
 }
 
 fn write_at<W: Write + Seek>(
