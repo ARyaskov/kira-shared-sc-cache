@@ -342,3 +342,39 @@ fn corrupted_payload_and_header_are_rejected() {
         other => panic!("expected Format error, got {other:?}"),
     }
 }
+
+/// Golden fingerprint of a fully populated v2 file; see the organelle test.
+#[test]
+fn golden_bytes_are_deterministic() {
+    const GOLDEN_LEN: usize = 282;
+    const GOLDEN_CRC64: u64 = 0x24ca_6704_3699_001d;
+
+    let write = |path: &std::path::Path| {
+        let gene_names = vec!["MT-ND1".to_string(), "ATP5F1A".to_string()];
+        let sample_names = vec!["S1".to_string(), "S2".to_string(), "S3".to_string()];
+        write_expr_bin_with_metadata(
+            path,
+            &ExprBinWriteInput {
+                genes: 2,
+                samples: 3,
+                values: &[0.0, 1.5, 2.25, 0.75, 3.0, 0.5],
+                mode: ExprCacheMode::Sample,
+                transform: ExprTransform::LOG1P_CP10K,
+                gene_names: Some(&gene_names),
+                sample_names: Some(&sample_names),
+            },
+        )
+        .expect("write");
+        std::fs::read(path).unwrap()
+    };
+    let a = write(&temp_file("golden_a"));
+    let b = write(&temp_file("golden_b"));
+    assert_eq!(a, b, "two writes of the same input must be byte-identical");
+    assert_eq!(
+        (a.len(), crc64_ecma(&a)),
+        (GOLDEN_LEN, GOLDEN_CRC64),
+        "on-disk bytes changed: len={} crc64={:#018x}",
+        a.len(),
+        crc64_ecma(&a)
+    );
+}

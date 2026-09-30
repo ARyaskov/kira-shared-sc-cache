@@ -1087,3 +1087,60 @@ fn access_patterns_open_successfully() {
         assert_eq!(view.nnz(), 4);
     }
 }
+
+/// Golden fingerprint of a fully populated file. The on-disk bytes are a
+/// pure function of the input: any change here is a format change and must
+/// come with a format version bump and an updated constant.
+#[test]
+fn golden_bytes_are_deterministic() {
+    const GOLDEN_LEN: usize = 1936;
+    const GOLDEN_CRC64: u64 = 0x3995_12f4_092c_6dfb;
+
+    let write = |path: &std::path::Path| {
+        let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
+        let ids = vec![
+            "ENSG1".to_string(),
+            "ENSG2".to_string(),
+            "ENSG3".to_string(),
+        ];
+        let types = vec!["Gene Expression".to_string(); 3];
+        let prov = sample_provenance();
+        let spliced = [1u32, 1, 3, 2];
+        let corrected = [0.5f32, 1.5, 3.5, 4.5];
+        write_shared_cache(
+            path,
+            &SharedCacheWriteInput {
+                genes: &genes,
+                barcodes: &barcodes,
+                col_ptr: &col_ptr,
+                row_idx: &row_idx,
+                values_u32: &values,
+                feature_ids: Some(&ids),
+                feature_types: Some(&types),
+                provenance: Some(&prov),
+                layers: &[
+                    Layer {
+                        name: "spliced",
+                        values: LayerInput::U32(&spliced),
+                    },
+                    Layer {
+                        name: "ambient_corrected",
+                        values: LayerInput::F32(&corrected),
+                    },
+                ],
+            },
+        )
+        .expect("write");
+        std::fs::read(path).unwrap()
+    };
+    let a = write(&temp_file("golden_a"));
+    let b = write(&temp_file("golden_b"));
+    assert_eq!(a, b, "two writes of the same input must be byte-identical");
+    assert_eq!(
+        (a.len(), crc64_ecma(&a)),
+        (GOLDEN_LEN, GOLDEN_CRC64),
+        "on-disk bytes changed: len={} crc64={:#018x}",
+        a.len(),
+        crc64_ecma(&a)
+    );
+}
