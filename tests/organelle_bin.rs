@@ -460,7 +460,7 @@ fn rejects_legacy_format_1_0_with_nonzero_data_crc64() {
 }
 
 #[test]
-fn rejects_future_minor_version() {
+fn accepts_future_minor_version_and_rejects_other_major() {
     let path = temp_file("future_minor");
     write_tiny(&path);
 
@@ -468,10 +468,17 @@ fn rejects_future_minor_version() {
     bytes[6..8].copy_from_slice(&3u16.to_le_bytes());
     resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
+    let view = mmap_shared_cache(&path).expect("minor versions are additive");
+    assert_eq!(view.format_version(), (1, 3));
+    assert!(view.unknown_block_kinds().is_empty());
 
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
     match mmap_shared_cache(&path) {
         Err(SharedCacheError::Format { message, .. }) => {
-            assert!(message.contains("minor version"), "unexpected: {message}");
+            assert!(message.contains("major version"), "unexpected: {message}");
         }
         other => panic!("expected Format error, got {other:?}"),
     }
@@ -746,20 +753,28 @@ fn rejects_unsorted_or_unknown_block_kinds() {
         other => panic!("expected Format error, got {other:?}"),
     }
 
-    // Unknown kind.
+    // Unknown kind out of order (first entry): rejected.
     let mut bytes = original.clone();
     bytes[table..table + 4].copy_from_slice(&99u32.to_le_bytes());
     resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
-    match mmap_shared_cache(&path) {
-        Err(SharedCacheError::Format { message, .. }) => {
-            assert!(
-                message.contains("unknown block kind"),
-                "unexpected: {message}"
-            );
-        }
-        other => panic!("expected Format error, got {other:?}"),
-    }
+    assert!(mmap_shared_cache(&path).is_err());
+
+    // Unknown kind in order (last entry, GeneNCells=6 relabelled 99): skipped
+    // and reported, the rest of the file stays usable.
+    let mut bytes = original.clone();
+    let last = table + 5 * 64;
+    assert_eq!(
+        u32::from_le_bytes(bytes[last..last + 4].try_into().unwrap()),
+        6
+    );
+    bytes[last..last + 4].copy_from_slice(&99u32.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    let view = mmap_shared_cache(&path).expect("unknown block kinds are skipped");
+    assert_eq!(view.unknown_block_kinds(), &[99]);
+    assert_eq!(view.gene_n_cells(), None);
+    assert!(view.gene_totals().is_some());
     let _ = std::fs::remove_file(&path);
 }
 

@@ -21,8 +21,11 @@ Goals:
 - Versioning: `version_major.version_minor`, current format version is **1.2**
 - Section alignment: 64 bytes
 
-Readers MUST reject unsupported major versions and any minor version newer
-than the one they implement. Minor versions are additive:
+Readers MUST reject an unsupported major version. Minor versions are
+additive: a newer minor only adds optional block kinds, so a reader MUST
+accept any minor version of a major it implements and skip block kinds it
+does not know (reporting them to the caller). Semantic changes to existing
+sections require a new major version.
 
 | Version | Change |
 | --- | --- |
@@ -30,8 +33,9 @@ than the one they implement. Minor versions are additive:
 | 1.1 | `data_crc64` is mandatory and verified on read (see §4) |
 | 1.2 | optional block table after `values_u32` (see §5) |
 
-A 1.2 reader accepts 1.0 files as legacy input without payload verification and
-1.1 files without blocks; writers MUST emit 1.2.
+A 1.2 reader accepts 1.0 files as legacy input without payload verification,
+1.1 files without blocks, and 1.x files with unknown blocks skipped; writers
+MUST emit the newest minor they implement.
 
 ### Atomic writes
 
@@ -155,8 +159,9 @@ the base sections. `data_crc64` covers the table and every payload.
 
 Entries MUST be sorted by ascending `kind`; a kind MAY appear at most once,
 except `Layer`, whose entries MUST be sorted by strictly ascending `name`.
-Readers MUST reject unknown kinds (the minor version is bumped whenever a
-kind is added).
+Readers MUST skip unknown kinds (they belong to a newer minor version) after
+verifying their placement and checksum like any other block; unknown kinds
+MAY repeat only with strictly ascending `name`, like `Layer`.
 
 ### 5.2 Block kinds
 

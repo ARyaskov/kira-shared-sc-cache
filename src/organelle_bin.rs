@@ -58,6 +58,8 @@ pub struct SharedCacheMmap {
     genes: Vec<String>,
     barcodes: Vec<String>,
     data_crc64: Option<u64>,
+    version_minor: u16,
+    unknown_block_kinds: Vec<u32>,
     col_ptr_range: Range<usize>,
     row_idx_range: Range<usize>,
     values_u32_range: Range<usize>,
@@ -173,6 +175,18 @@ impl SharedCacheMmap {
     /// checksum.
     pub fn data_crc64(&self) -> Option<u64> {
         self.data_crc64
+    }
+
+    /// On-disk format version `(major, minor)`.
+    pub fn format_version(&self) -> (u16, u16) {
+        (VERSION_MAJOR, self.version_minor)
+    }
+
+    /// Kinds of blocks present in the file that this crate version does not
+    /// understand (written by a newer minor version). They were skipped;
+    /// upgrade the crate to use them. Empty in the common case.
+    pub fn unknown_block_kinds(&self) -> &[u32] {
+        &self.unknown_block_kinds
     }
 
     /// CSC column pointers, `n_cells + 1` entries.
@@ -376,7 +390,7 @@ pub fn mmap_shared_cache_with(
     }
 
     let header = &mmap[..HEADER_SIZE];
-    parse_header(path, header, metadata.len() as usize)?;
+    let parsed = parse_header(path, header, metadata.len() as usize)?;
 
     let n_genes = read_u64(header, 16) as usize;
     let n_cells = read_u64(header, 24) as usize;
@@ -563,6 +577,8 @@ pub fn mmap_shared_cache_with(
         genes,
         barcodes,
         data_crc64,
+        version_minor: parsed.version_minor,
+        unknown_block_kinds: blocks.unknown_block_kinds,
         col_ptr_range,
         row_idx_range,
         values_u32_range,
@@ -586,6 +602,7 @@ struct DecodedBlocks {
     gene_totals_range: Option<Range<usize>>,
     gene_n_cells_range: Option<Range<usize>>,
     layers: Vec<(LayerMeta, Range<usize>)>,
+    unknown_block_kinds: Vec<u32>,
 }
 
 /// Validate the block table and decode every block.
@@ -604,14 +621,15 @@ fn decode_blocks(
     let mut out = DecodedBlocks::default();
     let mut prev: Option<(u32, &str)> = None;
     for (entry, r) in entries.iter().zip(ranges) {
-        let kind = BlockKind::from_u32(entry.kind)
-            .ok_or_else(|| format_error(path, &format!("unknown block kind {}", entry.kind)))?;
+        let kind = BlockKind::from_u32(entry.kind);
         if let Some((prev_kind, prev_name)) = prev {
+            // Equal kinds are only legal for multi-instance kinds (Layer,
+            // and by extension kinds this reader does not know), ordered by
+            // strictly ascending name.
+            let multi_instance = matches!(kind, Some(BlockKind::Layer) | None);
             let ordered = match entry.kind.cmp(&prev_kind) {
                 std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => {
-                    kind == BlockKind::Layer && entry.name.as_str() > prev_name
-                }
+                std::cmp::Ordering::Equal => multi_instance && entry.name.as_str() > prev_name,
                 std::cmp::Ordering::Less => false,
             };
             if !ordered {
@@ -622,6 +640,13 @@ fn decode_blocks(
             }
         }
         prev = Some((entry.kind, entry.name.as_str()));
+
+        // A kind added by a newer minor version: layout and checksum already
+        // covered it, its meaning is unknown, so skip it and report it.
+        let Some(kind) = kind else {
+            out.unknown_block_kinds.push(entry.kind);
+            continue;
+        };
 
         let payload = &mmap[r.clone()];
         let table = |expected: Option<usize>, name: &str| {
@@ -1050,10 +1075,9 @@ fn parse_header(
     if read_u16(header, 4) != VERSION_MAJOR {
         return Err(format_error(path, "unsupported major version"));
     }
+    // Minor versions are additive (CACHE_FILE.md §2): a newer minor only
+    // adds optional blocks, which the reader skips, so it is accepted.
     let version_minor = read_u16(header, 6);
-    if version_minor > VERSION_MINOR {
-        return Err(format_error(path, "unsupported minor version"));
-    }
     if read_u32(header, 8) != ENDIAN_TAG {
         return Err(format_error(path, "invalid endian tag"));
     }
