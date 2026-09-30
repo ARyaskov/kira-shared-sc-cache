@@ -231,9 +231,48 @@ pub struct SharedCacheWriteInput<'a> {
     pub layers: &'a [Layer<'a>],
 }
 
+/// Validated fixed-size header of a `kira-organelle.bin` file.
+///
+/// Obtained with [`read_shared_cache_header`] without mapping or scanning
+/// the payload: only the 256-byte header is read and its CRC checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedCacheHeader {
+    pub version_major: u16,
+    pub version_minor: u16,
+    pub n_genes: u64,
+    pub n_cells: u64,
+    pub nnz: u64,
+    /// Number of optional blocks (0 for formats before 1.2).
+    pub n_blocks: u64,
+    pub file_bytes: u64,
+    /// Payload checksum recorded in the header; `None` for format 1.0.
+    /// Not verified here, see [`mmap_shared_cache`].
+    pub data_crc64: Option<u64>,
+}
+
+/// Read and validate only the header (magic, version, header CRC, file
+/// size). Cheap: no mmap, no payload checksum, no CSC scan.
+pub fn read_shared_cache_header(path: &Path) -> Result<SharedCacheHeader, SharedCacheError> {
+    use std::io::Read;
+    let io = |source| SharedCacheError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io)?;
+    let metadata = file.metadata().map_err(io)?;
+    if metadata.len() < HEADER_SIZE as u64 {
+        return Err(format_error(path, "file too small"));
+    }
+    let mut header = [0u8; HEADER_SIZE];
+    file.read_exact(&mut header).map_err(io)?;
+    parse_header(path, &header, metadata.len() as usize)
+}
+
+/// `(n_genes, n_cells)` from the validated header; header-only, see
+/// [`read_shared_cache_header`].
 pub fn validate_dimensions(path: &Path) -> Result<(u64, u64), SharedCacheError> {
-    let mapped = mmap_shared_cache(path)?;
-    Ok((mapped.n_genes as u64, mapped.n_cells as u64))
+    let header = read_shared_cache_header(path)?;
+    Ok((header.n_genes, header.n_cells))
 }
 
 pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCacheError> {
@@ -274,7 +313,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     }
 
     let header = &mmap[..HEADER_SIZE];
-    validate_header(path, header, metadata.len() as usize)?;
+    parse_header(path, header, metadata.len() as usize)?;
 
     let n_genes = read_u64(header, 16) as usize;
     let n_cells = read_u64(header, 24) as usize;
@@ -910,7 +949,11 @@ fn write_cache_file(
     file.sync_all().map_err(io)
 }
 
-fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), SharedCacheError> {
+fn parse_header(
+    path: &Path,
+    header: &[u8],
+    file_len: usize,
+) -> Result<SharedCacheHeader, SharedCacheError> {
     if &header[0..4] != MAGIC {
         return Err(format_error(path, "invalid magic"));
     }
@@ -962,7 +1005,16 @@ fn validate_header(path: &Path, header: &[u8], file_len: usize) -> Result<(), Sh
     }
 
     // Section placement is verified against the canonical layout by the caller.
-    Ok(())
+    Ok(SharedCacheHeader {
+        version_major: VERSION_MAJOR,
+        version_minor,
+        n_genes: read_u64(header, 16),
+        n_cells: read_u64(header, 24),
+        nnz: read_u64(header, 32),
+        n_blocks,
+        file_bytes: file_bytes as u64,
+        data_crc64: (version_minor >= 1).then(|| read_u64(header, 128)),
+    })
 }
 
 /// Absolute byte offsets of every section, derived from section sizes alone.

@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use kira_shared_sc_cache::{
     Layer, LayerDtype, LayerInput, LayerValues, MatrixState, Provenance, SHARED_CACHE_BASENAME,
     SharedCacheError, SharedCacheWriteInput, SourceFile, crc64_ecma, mmap_shared_cache,
-    read_shared_cache_owned, resolve_shared_cache_filename, validate_dimensions,
-    write_shared_cache,
+    read_shared_cache_header, read_shared_cache_owned, resolve_shared_cache_filename,
+    validate_dimensions, write_shared_cache,
 };
 
 const HEADER_SIZE: usize = 256;
@@ -1015,5 +1015,35 @@ fn duplicate_gene_symbols_are_allowed() {
     )
     .expect("symbols are display names, duplicates are legal");
     assert_eq!(mmap_shared_cache(&path).unwrap().genes(), genes.as_slice());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn header_read_is_header_only() {
+    let path = temp_file("header_only");
+    write_tiny(&path);
+    let header = read_shared_cache_header(&path).expect("header");
+    assert_eq!((header.version_major, header.version_minor), (1, 2));
+    assert_eq!((header.n_genes, header.n_cells, header.nnz), (3, 2, 4));
+    assert_eq!(header.n_blocks, 3);
+    assert_eq!(header.file_bytes, std::fs::metadata(&path).unwrap().len());
+    assert!(header.data_crc64.is_some());
+
+    // Corrupt the payload: the header-only path still answers, the full
+    // open does not.
+    let len = std::fs::metadata(&path).unwrap().len();
+    let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(len - 4)).unwrap();
+    f.write_all(&[0xFF; 4]).unwrap();
+    drop(f);
+    assert_eq!(validate_dimensions(&path).unwrap(), (3, 2));
+    assert!(mmap_shared_cache(&path).is_err());
+
+    // A corrupted header is still rejected.
+    let mut f = OpenOptions::new().write(true).open(&path).unwrap();
+    f.seek(SeekFrom::Start(16)).unwrap();
+    f.write_all(&[0xFF]).unwrap();
+    drop(f);
+    assert!(read_shared_cache_header(&path).is_err());
     let _ = std::fs::remove_file(&path);
 }
