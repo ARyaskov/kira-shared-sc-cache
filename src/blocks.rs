@@ -26,6 +26,14 @@ pub enum BlockKind {
     /// String table of `2k` entries holding sorted `key, value` pairs; see
     /// [`Provenance`].
     Provenance = 3,
+    /// `u64[n_cells]`: sum of `values_u32` per column (library size over all
+    /// rows). Verified against the matrix on read.
+    CellLibsize = 4,
+    /// `u64[n_genes]`: sum of `values_u32` per row. Verified on read.
+    GeneTotals = 5,
+    /// `u32[n_genes]`: number of cells with a non-zero count per row.
+    /// Verified on read.
+    GeneNCells = 6,
 }
 
 impl BlockKind {
@@ -34,6 +42,9 @@ impl BlockKind {
             1 => Some(Self::FeatureIds),
             2 => Some(Self::FeatureTypes),
             3 => Some(Self::Provenance),
+            4 => Some(Self::CellLibsize),
+            5 => Some(Self::GeneTotals),
+            6 => Some(Self::GeneNCells),
             _ => None,
         }
     }
@@ -206,14 +217,14 @@ impl Provenance {
 
     /// Rebuild from `key, value` pairs; keys must be strictly ascending.
     pub(crate) fn from_pairs(pairs: &[String]) -> Result<Self, String> {
-        if pairs.len() % 2 != 0 {
+        if !pairs.len().is_multiple_of(2) {
             return Err("provenance table must hold key/value pairs".to_string());
         }
         let mut out = Self::default();
         let mut sources: BTreeMap<usize, SourceFile> = BTreeMap::new();
         let mut prev_key: Option<&str> = None;
-        for kv in pairs.chunks_exact(2) {
-            let (key, value) = (kv[0].as_str(), kv[1].as_str());
+        for [key, value] in pairs.as_chunks::<2>().0 {
+            let (key, value) = (key.as_str(), value.as_str());
             if key.is_empty() {
                 return Err("provenance key must not be empty".to_string());
             }

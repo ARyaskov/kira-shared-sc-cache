@@ -60,6 +60,9 @@ pub struct SharedCacheMmap {
     feature_ids: Option<Vec<String>>,
     feature_types: Option<Vec<String>>,
     provenance: Option<Provenance>,
+    cell_libsize_range: Option<Range<usize>>,
+    gene_totals_range: Option<Range<usize>>,
+    gene_n_cells_range: Option<Range<usize>>,
 }
 
 impl SharedCacheMmap {
@@ -104,6 +107,40 @@ impl SharedCacheMmap {
     /// Provenance recorded by the producer, if any.
     pub fn provenance(&self) -> Option<&Provenance> {
         self.provenance.as_ref()
+    }
+
+    /// Number of detected features (structural non-zeros) in `cell`.
+    ///
+    /// Always available: derived from `col_ptr`. Panics if `cell >= n_cells`.
+    pub fn cell_n_detected(&self, cell: usize) -> usize {
+        let col_ptr = self.col_ptr();
+        (col_ptr[cell + 1] - col_ptr[cell]) as usize
+    }
+
+    /// Library size (sum of counts over all rows) per cell, verified against
+    /// the matrix on open. `None` for files written before format 1.2.
+    pub fn cell_libsize(&self) -> Option<&[u64]> {
+        // SAFETY: see `col_ptr`; block payloads are 64-byte aligned.
+        self.cell_libsize_range
+            .as_ref()
+            .map(|r| unsafe { section_slice::<u64>(&self.mmap, r) })
+    }
+
+    /// Total counts per gene, verified on open. `None` before format 1.2.
+    pub fn gene_totals(&self) -> Option<&[u64]> {
+        // SAFETY: see `cell_libsize`.
+        self.gene_totals_range
+            .as_ref()
+            .map(|r| unsafe { section_slice::<u64>(&self.mmap, r) })
+    }
+
+    /// Number of cells expressing each gene, verified on open. `None` before
+    /// format 1.2.
+    pub fn gene_n_cells(&self) -> Option<&[u32]> {
+        // SAFETY: see `cell_libsize`.
+        self.gene_n_cells_range
+            .as_ref()
+            .map(|r| unsafe { section_slice::<u32>(&self.mmap, r) })
     }
 
     /// CRC-64/ECMA-182 of the payload (`header_size..file_bytes`), verified
@@ -252,7 +289,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
             .checked_mul(BLOCK_ENTRY_SIZE)
             .ok_or_else(|| format_error(path, "block table size overflows usize"))?;
         let table_range = range(path, &mmap, blocks_offset, table_bytes, "block table")?;
-        for entry in mmap[table_range].chunks_exact(BLOCK_ENTRY_SIZE) {
+        for entry in mmap[table_range].as_chunks::<BLOCK_ENTRY_SIZE>().0 {
             entries.push(BlockEntry::decode(entry).map_err(|m| format_error(path, &m))?);
         }
     }
@@ -359,10 +396,9 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     let col_ptr = unsafe { section_slice::<u64>(&mmap, &col_ptr_range) };
     let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
     let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
-    validate_csc(path, col_ptr, row_idx, n_genes, nnz)?;
-    validate_values(path, values_u32)?;
+    let stats = scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?;
 
-    let blocks = decode_blocks(path, &mmap, &entries, &layout.blocks, n_genes)?;
+    let blocks = decode_blocks(path, &mmap, &entries, &layout.blocks, n_genes, &stats)?;
 
     Ok(SharedCacheMmap {
         mmap,
@@ -378,6 +414,9 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         feature_ids: blocks.feature_ids,
         feature_types: blocks.feature_types,
         provenance: blocks.provenance,
+        cell_libsize_range: blocks.cell_libsize_range,
+        gene_totals_range: blocks.gene_totals_range,
+        gene_n_cells_range: blocks.gene_n_cells_range,
     })
 }
 
@@ -387,6 +426,9 @@ struct DecodedBlocks {
     feature_ids: Option<Vec<String>>,
     feature_types: Option<Vec<String>>,
     provenance: Option<Provenance>,
+    cell_libsize_range: Option<Range<usize>>,
+    gene_totals_range: Option<Range<usize>>,
+    gene_n_cells_range: Option<Range<usize>>,
 }
 
 /// Validate the block table and decode every block.
@@ -398,6 +440,7 @@ fn decode_blocks(
     entries: &[BlockEntry],
     ranges: &[Range<usize>],
     n_genes: usize,
+    stats: &CscStats,
 ) -> Result<DecodedBlocks, SharedCacheError> {
     let mut out = DecodedBlocks::default();
     let mut prev_kind: Option<u32> = None;
@@ -444,9 +487,66 @@ fn decode_blocks(
                 out.provenance =
                     Some(Provenance::from_pairs(&pairs).map_err(|m| format_error(path, &m))?);
             }
+            BlockKind::CellLibsize => {
+                expect_plain("CellLibsize")?;
+                // SAFETY: block payloads are 64-byte aligned and in bounds.
+                let stored = unsafe { stats_slice::<u64>(path, mmap, r, "CellLibsize")? };
+                if stored != stats.cell_libsize.as_slice() {
+                    return Err(format_error(
+                        path,
+                        "CellLibsize block disagrees with the matrix",
+                    ));
+                }
+                out.cell_libsize_range = Some(r.clone());
+            }
+            BlockKind::GeneTotals => {
+                expect_plain("GeneTotals")?;
+                // SAFETY: see CellLibsize.
+                let stored = unsafe { stats_slice::<u64>(path, mmap, r, "GeneTotals")? };
+                if stored != stats.gene_totals.as_slice() {
+                    return Err(format_error(
+                        path,
+                        "GeneTotals block disagrees with the matrix",
+                    ));
+                }
+                out.gene_totals_range = Some(r.clone());
+            }
+            BlockKind::GeneNCells => {
+                expect_plain("GeneNCells")?;
+                // SAFETY: see CellLibsize.
+                let stored = unsafe { stats_slice::<u32>(path, mmap, r, "GeneNCells")? };
+                if stored != stats.gene_n_cells.as_slice() {
+                    return Err(format_error(
+                        path,
+                        "GeneNCells block disagrees with the matrix",
+                    ));
+                }
+                out.gene_n_cells_range = Some(r.clone());
+            }
         }
     }
     Ok(out)
+}
+
+/// View a numeric block payload; its length must be a whole number of `T`.
+///
+/// # Safety
+///
+/// `r` must be a validated, 64-byte aligned payload range inside `mmap`.
+unsafe fn stats_slice<'a, T: crate::bytes::LeBytes>(
+    path: &Path,
+    mmap: &'a Mmap,
+    r: &Range<usize>,
+    name: &str,
+) -> Result<&'a [T], SharedCacheError> {
+    if !r.len().is_multiple_of(std::mem::size_of::<T>()) {
+        return Err(format_error(
+            path,
+            &format!("{name} block length is not a multiple of the element size"),
+        ));
+    }
+    // SAFETY: forwarded from the caller contract.
+    Ok(unsafe { section_slice::<T>(mmap, r) })
 }
 
 /// Identifiers used as join keys must be unique.
@@ -475,6 +575,7 @@ struct PendingBlock<'a> {
 fn build_blocks<'a>(
     path: &Path,
     input: &SharedCacheWriteInput<'a>,
+    stats: &CscStats,
 ) -> Result<Vec<PendingBlock<'a>>, SharedCacheError> {
     let n_genes = input.genes.len();
     let mut blocks = Vec::new();
@@ -515,6 +616,25 @@ fn build_blocks<'a>(
         });
     }
 
+    blocks.push(PendingBlock {
+        kind: BlockKind::CellLibsize,
+        flags: 0,
+        name: "",
+        payload: Cow::Owned(le_bytes(&stats.cell_libsize).to_vec()),
+    });
+    blocks.push(PendingBlock {
+        kind: BlockKind::GeneTotals,
+        flags: 0,
+        name: "",
+        payload: Cow::Owned(le_bytes(&stats.gene_totals).to_vec()),
+    });
+    blocks.push(PendingBlock {
+        kind: BlockKind::GeneNCells,
+        flags: 0,
+        name: "",
+        payload: Cow::Owned(le_bytes(&stats.gene_n_cells).to_vec()),
+    });
+
     for b in &blocks {
         if b.name.len() > BLOCK_NAME_MAX {
             return Err(format_error(path, "block name exceeds 32 bytes"));
@@ -537,13 +657,19 @@ pub fn write_shared_cache(
     }
 
     let nnz = input.values_u32.len();
-    validate_csc(path, input.col_ptr, input.row_idx, n_genes, nnz)?;
-    validate_values(path, input.values_u32)?;
+    let stats = scan_csc(
+        path,
+        input.col_ptr,
+        input.row_idx,
+        input.values_u32,
+        n_genes,
+        nnz,
+    )?;
 
     let genes_table = encode_string_table(input.genes).map_err(|m| format_error(path, &m))?;
     let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
 
-    let blocks = build_blocks(path, input)?;
+    let blocks = build_blocks(path, input, &stats)?;
     let block_sizes: Vec<usize> = blocks.iter().map(|b| b.payload.len()).collect();
     let layout = canonical_layout(
         path,
@@ -830,13 +956,26 @@ fn canonical_layout(
     })
 }
 
-fn validate_csc(
+/// Per-cell and per-gene sums derived from one pass over the CSC arrays.
+struct CscStats {
+    cell_libsize: Vec<u64>,
+    gene_totals: Vec<u64>,
+    gene_n_cells: Vec<u32>,
+}
+
+/// Validate the canonical CSC invariants and accumulate the summary
+/// statistics in the same pass.
+///
+/// Canonical CSC stores only structural non-zeros: an explicit zero would
+/// inflate per-cell "detected genes" derived from `col_ptr` deltas.
+fn scan_csc(
     path: &Path,
     col_ptr: &[u64],
     row_idx: &[u32],
+    values_u32: &[u32],
     n_genes: usize,
     nnz: usize,
-) -> Result<(), SharedCacheError> {
+) -> Result<CscStats, SharedCacheError> {
     if col_ptr.is_empty() {
         return Err(format_error(path, "col_ptr must not be empty"));
     }
@@ -846,8 +985,21 @@ fn validate_csc(
     if *col_ptr.last().unwrap_or(&0) as usize != nnz {
         return Err(format_error(path, "col_ptr[n_cells] must equal nnz"));
     }
+    if row_idx.len() != nnz || values_u32.len() != nnz {
+        return Err(format_error(
+            path,
+            "row_idx and values_u32 must have nnz entries",
+        ));
+    }
 
-    for obs in 0..(col_ptr.len() - 1) {
+    let n_cells = col_ptr.len() - 1;
+    let mut stats = CscStats {
+        cell_libsize: Vec::with_capacity(n_cells),
+        gene_totals: vec![0u64; n_genes],
+        gene_n_cells: vec![0u32; n_genes],
+    };
+
+    for obs in 0..n_cells {
         if col_ptr[obs] > col_ptr[obs + 1] {
             return Err(format_error(path, "col_ptr must be monotonic"));
         }
@@ -858,7 +1010,8 @@ fn validate_csc(
         }
 
         let mut prev: Option<u32> = None;
-        for &row in &row_idx[start..end] {
+        let mut libsize = 0u64;
+        for (&row, &value) in row_idx[start..end].iter().zip(&values_u32[start..end]) {
             if row as usize >= n_genes {
                 return Err(format_error(path, "row_idx out of bounds"));
             }
@@ -870,23 +1023,21 @@ fn validate_csc(
                     "row_idx must be strictly increasing inside each column",
                 ));
             }
+            if value == 0 {
+                return Err(format_error(
+                    path,
+                    "values_u32 must not contain explicit zeros",
+                ));
+            }
             prev = Some(row);
+            libsize += u64::from(value);
+            stats.gene_totals[row as usize] += u64::from(value);
+            stats.gene_n_cells[row as usize] += 1;
         }
+        stats.cell_libsize.push(libsize);
     }
 
-    Ok(())
-}
-
-/// Canonical CSC stores only structural non-zeros: an explicit zero would
-/// inflate per-cell "detected genes" derived from `col_ptr` deltas.
-fn validate_values(path: &Path, values_u32: &[u32]) -> Result<(), SharedCacheError> {
-    if values_u32.contains(&0) {
-        return Err(format_error(
-            path,
-            "values_u32 must not contain explicit zeros",
-        ));
-    }
-    Ok(())
+    Ok(stats)
 }
 
 fn parse_table(

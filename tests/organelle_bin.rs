@@ -23,6 +23,20 @@ fn resign(bytes: &mut [u8]) {
     bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
 }
 
+/// Turn a freshly written file into its pre-1.2 shape: drop the block table
+/// and payloads, zero the block header fields and re-sign.
+fn strip_blocks(bytes: &[u8]) -> Vec<u8> {
+    let nnz = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let values_offset = u64::from_le_bytes(bytes[88..96].try_into().unwrap()) as usize;
+    let mut out = bytes[..values_offset + nnz * 4].to_vec();
+    out[96..104].fill(0);
+    out[104..112].fill(0);
+    let file_bytes = out.len() as u64;
+    out[112..120].copy_from_slice(&file_bytes.to_le_bytes());
+    resign(&mut out);
+    out
+}
+
 fn write_tiny(path: &std::path::Path) {
     let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();
     write_shared_cache(
@@ -322,11 +336,13 @@ fn rejects_explicit_zero_value_on_read() {
     )
     .expect("write");
 
-    // values_u32 is the last section: zero its final entry and re-sign so the
-    // payload checksum passes and only validate_values can reject the file.
+    // Zero the final values_u32 entry and re-sign so the payload checksum
+    // passes and only the CSC scan can reject the file.
     let mut bytes = std::fs::read(&path).unwrap();
-    let len = bytes.len();
-    bytes[len - 4..].fill(0);
+    let nnz = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+    let values_offset = u64::from_le_bytes(bytes[88..96].try_into().unwrap()) as usize;
+    let last = values_offset + (nnz - 1) * 4;
+    bytes[last..last + 4].fill(0);
     resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
 
@@ -406,7 +422,7 @@ fn accepts_legacy_format_1_0_without_payload_checksum() {
     let path = temp_file("legacy_1_0");
     write_tiny(&path);
 
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = strip_blocks(&std::fs::read(&path).unwrap());
     bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
     bytes[128..136].fill(0);
     bytes[120..128].fill(0);
@@ -417,6 +433,8 @@ fn accepts_legacy_format_1_0_without_payload_checksum() {
     let view = mmap_shared_cache(&path).expect("legacy 1.0 must still open");
     assert_eq!(view.data_crc64(), None);
     assert_eq!(view.nnz(), 4);
+    assert_eq!(view.cell_libsize(), None);
+    assert_eq!(view.cell_n_detected(1), 2);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -425,7 +443,7 @@ fn rejects_legacy_format_1_0_with_nonzero_data_crc64() {
     let path = temp_file("legacy_bad");
     write_tiny(&path);
 
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = strip_blocks(&std::fs::read(&path).unwrap());
     bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
     bytes[120..128].fill(0);
     let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
@@ -588,10 +606,10 @@ fn roundtrip_feature_identity_and_provenance_blocks() {
     assert_eq!(view.nnz(), 4);
     assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
 
-    // Header advertises three blocks and the format minor 2.
+    // Header advertises six blocks (3 metadata + 3 stats) and format minor 2.
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()), 2);
-    assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 3);
+    assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 6);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -603,9 +621,10 @@ fn file_without_blocks_reports_absent_metadata() {
     assert_eq!(view.feature_ids(), None);
     assert_eq!(view.feature_types(), None);
     assert_eq!(view.provenance(), None);
+    // The summary-statistics blocks are always written.
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 0);
-    assert_eq!(u64::from_le_bytes(bytes[104..112].try_into().unwrap()), 0);
+    assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 3);
+    assert!(view.cell_libsize().is_some());
     let _ = std::fs::remove_file(&path);
 }
 
@@ -613,12 +632,13 @@ fn file_without_blocks_reports_absent_metadata() {
 fn accepts_format_1_1_file_without_block_table() {
     let path = temp_file("legacy_1_1");
     write_tiny(&path);
-    let mut bytes = std::fs::read(&path).unwrap();
+    let mut bytes = strip_blocks(&std::fs::read(&path).unwrap());
     bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
     resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
     let view = mmap_shared_cache(&path).expect("1.1 must still open");
     assert_eq!(view.provenance(), None);
+    assert_eq!(view.gene_totals(), None);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -715,6 +735,44 @@ fn rejects_unsorted_or_unknown_block_kinds() {
                 message.contains("unknown block kind"),
                 "unexpected: {message}"
             );
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn stats_blocks_match_matrix_and_n_detected_is_derived() {
+    let path = temp_file("stats");
+    write_tiny(&path);
+    // tiny_input: [[1, 0], [2, 4], [0, 5]] (genes x cells)
+    let view = mmap_shared_cache(&path).expect("mmap");
+    assert_eq!(view.cell_libsize(), Some(&[3u64, 9][..]));
+    assert_eq!(view.gene_totals(), Some(&[1u64, 6, 5][..]));
+    assert_eq!(view.gene_n_cells(), Some(&[1u32, 2, 1][..]));
+    assert_eq!(view.cell_n_detected(0), 2);
+    assert_eq!(view.cell_n_detected(1), 2);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn rejects_stats_block_that_disagrees_with_matrix() {
+    let path = temp_file("stats_bad");
+    write_tiny(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let table = u64::from_le_bytes(bytes[104..112].try_into().unwrap()) as usize;
+    // First block is CellLibsize (kind 4) since no metadata blocks were given.
+    assert_eq!(
+        u32::from_le_bytes(bytes[table..table + 4].try_into().unwrap()),
+        4
+    );
+    let payload = u64::from_le_bytes(bytes[table + 8..table + 16].try_into().unwrap()) as usize;
+    bytes[payload] ^= 0x01;
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(message.contains("disagrees"), "unexpected: {message}");
         }
         other => panic!("expected Format error, got {other:?}"),
     }

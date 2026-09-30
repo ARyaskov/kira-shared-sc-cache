@@ -148,8 +148,16 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let feature_types = cache.feature_types();
     let provenance = cache.provenance();
 
+    // Summary statistics, verified against the matrix on open
+    // (None for files written before format 1.2).
+    let libsize = cache.cell_libsize();
+    let gene_totals = cache.gene_totals();
+    let gene_n_cells = cache.gene_n_cells();
+    let detected_in_first_cell = cache.cell_n_detected(0);
+
     let _ = (n_genes, n_cells, genes, barcodes, col_ptr, row_idx, values);
     let _ = (feature_ids, feature_types, provenance);
+    let _ = (libsize, gene_totals, gene_n_cells, detected_in_first_cell);
     Ok(())
 }
 ```

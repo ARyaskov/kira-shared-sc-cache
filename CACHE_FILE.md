@@ -159,6 +159,16 @@ kind is added).
 | 1 | `FeatureIds` | string table, `n_genes` entries | stable feature identifiers (Ensembl gene IDs for 10x references); MUST be unique |
 | 2 | `FeatureTypes` | string table, `n_genes` entries | 10x `feature_type` per row, e.g. `Gene Expression`, `Antibody Capture`, `CRISPR Guide Capture` |
 | 3 | `Provenance` | string table, `2k` entries | `key, value` pairs, keys strictly ascending and unique |
+| 4 | `CellLibsize` | `u64[n_cells]` | sum of `values_u32` per column over all rows |
+| 5 | `GeneTotals` | `u64[n_genes]` | sum of `values_u32` per row |
+| 6 | `GeneNCells` | `u32[n_genes]` | number of cells with a non-zero count per row |
+
+Blocks 4-6 are written by every conforming producer and verified by the
+reader against the CSC arrays, so all consumers share identical per-cell and
+per-gene totals without rescanning `nnz` entries. The number of detected
+features per cell is `col_ptr[c + 1] - col_ptr[c]` and is not stored. When
+`FeatureTypes` is present the totals still span all rows; consumers that need
+per-modality library sizes must recompute them for their feature type.
 
 `genes` in the base layout remains the display name (typically the symbol).
 Symbols are not unique and mitochondrial prefixes are species-specific
