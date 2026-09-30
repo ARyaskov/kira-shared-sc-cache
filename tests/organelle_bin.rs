@@ -948,3 +948,72 @@ fn rejects_non_finite_layer_value_on_read() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn rejects_duplicate_barcodes_on_write_and_read() {
+    let path = temp_file("dup_barcodes");
+    let genes = vec!["G1".to_string()];
+    let barcodes = vec!["C1".to_string(), "C1".to_string()];
+    let res = write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &[0, 1, 1],
+            row_idx: &[0],
+            values_u32: &[7],
+            ..Default::default()
+        },
+    );
+    match res {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(
+                message.contains("barcodes must be unique"),
+                "unexpected: {message}"
+            );
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+
+    // Craft the duplicate on disk: barcodes "C1","C2" -> "C1","C1".
+    write_tiny(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let table = u64::from_le_bytes(bytes[56..64].try_into().unwrap()) as usize;
+    let table_len = u64::from_le_bytes(bytes[64..72].try_into().unwrap()) as usize;
+    let blob = &mut bytes[table + 4 + 3 * 4..table + table_len];
+    assert_eq!(blob, b"C1C2");
+    blob[3] = b'1';
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    match mmap_shared_cache(&path) {
+        Err(SharedCacheError::Format { message, .. }) => {
+            assert!(
+                message.contains("barcodes must be unique"),
+                "unexpected: {message}"
+            );
+        }
+        other => panic!("expected Format error, got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn duplicate_gene_symbols_are_allowed() {
+    let path = temp_file("dup_symbols");
+    let genes = vec!["TBCE".to_string(), "TBCE".to_string()];
+    let barcodes = vec!["C1".to_string()];
+    write_shared_cache(
+        &path,
+        &SharedCacheWriteInput {
+            genes: &genes,
+            barcodes: &barcodes,
+            col_ptr: &[0, 2],
+            row_idx: &[0, 1],
+            values_u32: &[1, 2],
+            ..Default::default()
+        },
+    )
+    .expect("symbols are display names, duplicates are legal");
+    assert_eq!(mmap_shared_cache(&path).unwrap().genes(), genes.as_slice());
+    let _ = std::fs::remove_file(&path);
+}

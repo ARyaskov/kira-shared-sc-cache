@@ -395,6 +395,7 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         Some(n_cells),
         "barcodes",
     )?;
+    validate_unique(path, &barcodes, "barcodes")?;
 
     let col_ptr_range = range(
         path,
@@ -625,7 +626,8 @@ unsafe fn stats_slice<'a, T: crate::bytes::LeBytes>(
     Ok(unsafe { section_slice::<T>(mmap, r) })
 }
 
-/// Identifiers used as join keys must be unique.
+/// Identifiers used as join keys (barcodes, feature IDs) must be unique.
+/// Gene symbols are display names and are deliberately not checked.
 fn validate_unique(path: &Path, values: &[String], field: &str) -> Result<(), SharedCacheError> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(values.len());
     for v in values {
@@ -781,6 +783,7 @@ pub fn write_shared_cache(
         nnz,
     )?;
 
+    validate_unique(path, input.barcodes, "barcodes")?;
     let genes_table = encode_string_table(input.genes).map_err(|m| format_error(path, &m))?;
     let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
 

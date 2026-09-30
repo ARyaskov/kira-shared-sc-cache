@@ -57,6 +57,11 @@ The file is composed of:
    - every `row_idx < n_genes`
    - every `values_u32 >= 1`: explicit zeros are forbidden, so `nnz` per
      column equals the number of detected genes in that cell
+
+   String table invariants:
+   - barcodes MUST be unique (they are the per-cell join key)
+   - gene names are display names and MAY repeat (10x references contain
+     duplicated symbols); use the `FeatureIds` block for unique keys
 5. Block table and block payloads (format 1.2+, may be absent; see §5)
 
 All header offsets are absolute from file start.
