@@ -1,23 +1,27 @@
 use std::fs::File;
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::BufWriter;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 use thiserror::Error;
 
+use crate::bytes::{
+    ALIGNMENT, ZERO_PAD, aligned_end, check_range, le_bytes, read_u16, read_u32, read_u64,
+    section_slice, write_at, write_u16, write_u32, write_u64,
+};
+use crate::crc64::{Crc64Ecma, crc64_ecma};
+use crate::string_table::{encode_string_table, parse_string_table};
+
 const HEADER_SIZE: usize = 256;
-const ALIGNMENT: usize = 64;
 const MAGIC: &[u8; 4] = b"KORG";
 const VERSION_MAJOR: u16 = 1;
 /// Format minor version written by this crate. Minor 1 adds a mandatory
 /// payload checksum (`data_crc64`); minor 0 files are read as legacy.
 const VERSION_MINOR: u16 = 1;
 const ENDIAN_TAG: u32 = 0x1234_5678;
-const CRC64_ECMA_POLY: u64 = 0x42F0_E1EB_A9EA_3693;
 
 const WRITE_BUF: usize = 1 << 20;
-const ZERO_PAD: [u8; ALIGNMENT] = [0u8; ALIGNMENT];
 
 #[derive(Debug, Error)]
 pub enum SharedCacheError {
@@ -103,27 +107,6 @@ impl SharedCacheMmap {
     }
 }
 
-/// Reinterpret a validated byte range of the mapping as a `&[T]` slice.
-///
-/// # Safety
-///
-/// `range` must lie inside `mmap`, start on an `align_of::<T>()` boundary
-/// and have a length that is a multiple of `size_of::<T>()`. `T` must be a
-/// plain-old-data integer type whose in-memory layout equals the on-disk
-/// little-endian layout (this crate compiles only on little-endian hosts).
-unsafe fn section_slice<'a, T>(mmap: &'a Mmap, range: &Range<usize>) -> &'a [T] {
-    let bytes = &mmap[range.clone()];
-    debug_assert_eq!((bytes.as_ptr() as usize) % std::mem::align_of::<T>(), 0);
-    debug_assert_eq!(bytes.len() % std::mem::size_of::<T>(), 0);
-    // SAFETY: guaranteed by the caller contract above.
-    unsafe {
-        std::slice::from_raw_parts(
-            bytes.as_ptr().cast::<T>(),
-            bytes.len() / std::mem::size_of::<T>(),
-        )
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct SharedCacheOwned {
     pub path: PathBuf,
@@ -169,24 +152,19 @@ pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCa
 }
 
 pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
-    let file = File::open(path).map_err(|source| SharedCacheError::Io {
+    let io = |source| SharedCacheError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    let metadata = file.metadata().map_err(|source| SharedCacheError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    };
+    let file = File::open(path).map_err(io)?;
+    let metadata = file.metadata().map_err(io)?;
     if metadata.len() < HEADER_SIZE as u64 {
         return Err(format_error(path, "file too small"));
     }
 
-    let mmap = unsafe {
-        Mmap::map(&file).map_err(|source| SharedCacheError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?
-    };
+    // SAFETY: the mapping is read-only; the file is expected not to be
+    // modified concurrently (writers replace it atomically via rename).
+    let mmap = unsafe { Mmap::map(&file).map_err(io)? };
     #[cfg(unix)]
     {
         let _ = mmap.advise(memmap2::Advice::Sequential);
@@ -246,38 +224,38 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
         None
     };
 
-    let genes = parse_string_table(
+    let genes = parse_table(
         path,
         &mmap,
         layout.genes_table_offset,
         genes_table_bytes,
-        n_genes,
+        Some(n_genes),
         "genes",
     )?;
-    let barcodes = parse_string_table(
+    let barcodes = parse_table(
         path,
         &mmap,
         layout.barcodes_table_offset,
         barcodes_table_bytes,
-        n_cells,
+        Some(n_cells),
         "barcodes",
     )?;
 
-    let col_ptr_range = check_range(
+    let col_ptr_range = range(
         path,
         &mmap,
         layout.col_ptr_offset,
         layout.col_ptr_bytes,
         "col_ptr",
     )?;
-    let row_idx_range = check_range(
+    let row_idx_range = range(
         path,
         &mmap,
         layout.row_idx_offset,
         layout.row_idx_bytes,
         "row_idx",
     )?;
-    let values_u32_range = check_range(
+    let values_u32_range = range(
         path,
         &mmap,
         layout.values_u32_offset,
@@ -324,8 +302,8 @@ pub fn write_shared_cache(
     validate_csc(path, input.col_ptr, input.row_idx, n_genes, nnz)?;
     validate_values(path, input.values_u32)?;
 
-    let genes_table = encode_string_table(path, input.genes)?;
-    let barcodes_table = encode_string_table(path, input.barcodes)?;
+    let genes_table = encode_string_table(input.genes).map_err(|m| format_error(path, &m))?;
+    let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
 
     let layout = canonical_layout(path, n_cells, nnz, genes_table.len(), barcodes_table.len())?;
 
@@ -354,7 +332,7 @@ pub fn write_shared_cache(
 
 /// Temporary file next to `path` so that the final `rename` stays on one
 /// filesystem and is atomic.
-fn temp_sibling_path(path: &Path) -> Result<PathBuf, SharedCacheError> {
+pub(crate) fn temp_sibling_path(path: &Path) -> Result<PathBuf, SharedCacheError> {
     let name = path
         .file_name()
         .ok_or_else(|| format_error(path, "cache path has no file name"))?;
@@ -365,7 +343,7 @@ fn temp_sibling_path(path: &Path) -> Result<PathBuf, SharedCacheError> {
 }
 
 /// Best-effort durability of the directory entry created by `rename`.
-fn sync_parent_dir(path: &Path) {
+pub(crate) fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
@@ -415,7 +393,7 @@ fn write_cache_file(
         debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
         hasher.update(&ZERO_PAD[..offset - cursor]);
         hasher.update(bytes);
-        write_at(&mut writer, offset, bytes, path)?;
+        write_at(&mut writer, offset, bytes).map_err(io)?;
         cursor = offset + bytes.len();
     }
     debug_assert_eq!(cursor, layout.file_bytes);
@@ -443,7 +421,7 @@ fn write_cache_file(
     write_u64(&mut header, 128, data_crc64);
     let header_crc64 = crc64_ecma(&header);
     write_u64(&mut header, 120, header_crc64);
-    write_at(&mut writer, 0, &header, path)?;
+    write_at(&mut writer, 0, &header).map_err(io)?;
 
     let file = writer.into_inner().map_err(|err| io(err.into_error()))?;
     file.sync_all().map_err(io)
@@ -523,12 +501,7 @@ fn canonical_layout(
     barcodes_table_bytes: usize,
 ) -> Result<SectionLayout, SharedCacheError> {
     let overflow = || format_error(path, "section layout overflows usize");
-    let aligned_end = |offset: usize, len: usize| {
-        offset
-            .checked_add(len)
-            .and_then(|end| end.checked_next_multiple_of(ALIGNMENT))
-            .ok_or_else(overflow)
-    };
+    let next = |offset: usize, len: usize| aligned_end(offset, len).ok_or_else(overflow);
 
     let col_ptr_bytes = n_cells
         .checked_add(1)
@@ -537,11 +510,11 @@ fn canonical_layout(
     let row_idx_bytes = nnz.checked_mul(4).ok_or_else(overflow)?;
     let values_u32_bytes = row_idx_bytes;
 
-    let genes_table_offset = aligned_end(0, HEADER_SIZE)?;
-    let barcodes_table_offset = aligned_end(genes_table_offset, genes_table_bytes)?;
-    let col_ptr_offset = aligned_end(barcodes_table_offset, barcodes_table_bytes)?;
-    let row_idx_offset = aligned_end(col_ptr_offset, col_ptr_bytes)?;
-    let values_u32_offset = aligned_end(row_idx_offset, row_idx_bytes)?;
+    let genes_table_offset = next(0, HEADER_SIZE)?;
+    let barcodes_table_offset = next(genes_table_offset, genes_table_bytes)?;
+    let col_ptr_offset = next(barcodes_table_offset, barcodes_table_bytes)?;
+    let row_idx_offset = next(col_ptr_offset, col_ptr_bytes)?;
+    let values_u32_offset = next(row_idx_offset, row_idx_bytes)?;
     let file_bytes = values_u32_offset
         .checked_add(values_u32_bytes)
         .ok_or_else(overflow)?;
@@ -618,295 +591,31 @@ fn validate_values(path: &Path, values_u32: &[u32]) -> Result<(), SharedCacheErr
     Ok(())
 }
 
-fn parse_string_table(
+fn parse_table(
     path: &Path,
     bytes: &[u8],
     offset: usize,
     table_bytes: usize,
-    expected_count: usize,
+    expected_count: Option<usize>,
     field_name: &str,
 ) -> Result<Vec<String>, SharedCacheError> {
-    check_range(path, bytes, offset, table_bytes, field_name)?;
-
-    let table = &bytes[offset..offset + table_bytes];
-    if table.len() < 8 {
-        return Err(format_error(path, &format!("{field_name} table too small")));
-    }
-
-    let count = read_u32(table, 0) as usize;
-    if count != expected_count {
-        return Err(format_error(
-            path,
-            &format!("{field_name} count mismatch: expected {expected_count}, got {count}"),
-        ));
-    }
-
-    let offsets_len = (count + 1)
-        .checked_mul(4)
-        .ok_or_else(|| format_error(path, &format!("{field_name} offsets overflow")))?;
-    let blob_offset = 4 + offsets_len;
-    if table.len() < blob_offset {
-        return Err(format_error(
-            path,
-            &format!("{field_name} offsets truncated"),
-        ));
-    }
-
-    let blob_len = read_u32(table, 4 + count * 4) as usize;
-    if blob_offset + blob_len != table.len() {
-        return Err(format_error(
-            path,
-            &format!("{field_name} blob length mismatch"),
-        ));
-    }
-
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let start = read_u32(table, 4 + i * 4) as usize;
-        let end = read_u32(table, 4 + (i + 1) * 4) as usize;
-        if start > end || end > blob_len {
-            return Err(format_error(
-                path,
-                &format!("{field_name} offsets out of bounds"),
-            ));
-        }
-        let s = std::str::from_utf8(&table[blob_offset + start..blob_offset + end])
-            .map_err(|_| format_error(path, &format!("{field_name} utf8 decode error")))?;
-        out.push(s.to_string());
-    }
-
-    Ok(out)
+    let r = range(path, bytes, offset, table_bytes, field_name)?;
+    parse_string_table(&bytes[r], expected_count, field_name).map_err(|m| format_error(path, &m))
 }
 
-fn encode_string_table(path: &Path, strings: &[String]) -> Result<Vec<u8>, SharedCacheError> {
-    let total_bytes: usize = strings.iter().map(|s| s.len()).sum();
-    let mut out = Vec::with_capacity(4 + (strings.len() + 1) * 4 + total_bytes);
-    out.extend_from_slice(&(strings.len() as u32).to_le_bytes());
-
-    let mut blob: Vec<u8> = Vec::with_capacity(total_bytes);
-    let mut offsets: Vec<u32> = Vec::with_capacity(strings.len() + 1);
-    offsets.push(0);
-    for s in strings {
-        blob.extend_from_slice(s.as_bytes());
-        let next = u32::try_from(blob.len())
-            .map_err(|_| format_error(path, "string table exceeds u32 range"))?;
-        offsets.push(next);
-    }
-    for off in offsets {
-        out.extend_from_slice(&off.to_le_bytes());
-    }
-    out.extend_from_slice(&blob);
-
-    Ok(out)
-}
-
-fn check_range(
+fn range(
     path: &Path,
     bytes: &[u8],
     offset: usize,
     len: usize,
     field_name: &str,
 ) -> Result<Range<usize>, SharedCacheError> {
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| format_error(path, &format!("{field_name} range overflow")))?;
-    if end > bytes.len() {
-        return Err(format_error(
-            path,
-            &format!("{field_name} section out of bounds"),
-        ));
-    }
-    Ok(offset..end)
+    check_range(bytes, offset, len, field_name).map_err(|m| format_error(path, &m))
 }
 
-fn write_at<W: Write + Seek>(
-    writer: &mut W,
-    offset: usize,
-    data: &[u8],
-    path: &Path,
-) -> Result<(), SharedCacheError> {
-    writer
-        .seek(SeekFrom::Start(offset as u64))
-        .map_err(|source| SharedCacheError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    writer
-        .write_all(data)
-        .map_err(|source| SharedCacheError::Io {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-/// POD integer types whose in-memory bytes equal the on-disk little-endian layout.
-trait LeBytes {}
-impl LeBytes for u32 {}
-impl LeBytes for u64 {}
-
-/// View a slice of POD integers as raw little-endian bytes.
-fn le_bytes<T: LeBytes>(data: &[T]) -> &[u8] {
-    #[cfg(not(target_endian = "little"))]
-    compile_error!("kira-shared-sc-cache requires a little-endian host (see CACHE_FILE.md)");
-
-    let byte_len = std::mem::size_of_val(data);
-    // SAFETY: T is a POD integer (LeBytes is sealed to u32/u64); on a
-    // little-endian host its bytes already match the on-disk layout, and
-    // `byte_len` is exactly the slice's size in bytes.
-    unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) }
-}
-
-#[inline]
-fn write_u16(header: &mut [u8], offset: usize, value: u16) {
-    header[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline]
-fn write_u32(header: &mut [u8], offset: usize, value: u32) {
-    header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline]
-fn write_u64(header: &mut [u8], offset: usize, value: u64) {
-    header[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-#[inline]
-fn read_u16(buf: &[u8], offset: usize) -> u16 {
-    let mut arr = [0u8; 2];
-    arr.copy_from_slice(&buf[offset..offset + 2]);
-    u16::from_le_bytes(arr)
-}
-
-#[inline]
-fn read_u32(buf: &[u8], offset: usize) -> u32 {
-    let mut arr = [0u8; 4];
-    arr.copy_from_slice(&buf[offset..offset + 4]);
-    u32::from_le_bytes(arr)
-}
-
-#[inline]
-fn read_u64(buf: &[u8], offset: usize) -> u64 {
-    let mut arr = [0u8; 8];
-    arr.copy_from_slice(&buf[offset..offset + 8]);
-    u64::from_le_bytes(arr)
-}
-
-fn format_error(path: &Path, message: &str) -> SharedCacheError {
+pub(crate) fn format_error(path: &Path, message: &str) -> SharedCacheError {
     SharedCacheError::Format {
         path: path.to_path_buf(),
         message: message.to_string(),
-    }
-}
-
-// ─────────────────────────── CRC64-ECMA ───────────────────────────
-
-static CRC_TABLE: std::sync::OnceLock<[u64; 256]> = std::sync::OnceLock::new();
-
-fn crc_table() -> &'static [u64; 256] {
-    CRC_TABLE.get_or_init(|| {
-        let mut table = [0u64; 256];
-        let mut byte = 0usize;
-        while byte < 256 {
-            let mut crc = (byte as u64) << 56;
-            let mut bit = 0;
-            while bit < 8 {
-                if crc & 0x8000_0000_0000_0000 != 0 {
-                    crc = (crc << 1) ^ CRC64_ECMA_POLY;
-                } else {
-                    crc <<= 1;
-                }
-                bit += 1;
-            }
-            table[byte] = crc;
-            byte += 1;
-        }
-        table
-    })
-}
-
-/// Streaming CRC-64/ECMA-182 hasher: poly=0x42F0_E1EB_A9EA_3693, init=0,
-/// no reflection, no XOR-out. Check value for `"123456789"` is
-/// `0x6c40df5f0b497347`.
-#[derive(Debug, Clone)]
-pub struct Crc64Ecma {
-    crc: u64,
-}
-
-impl Default for Crc64Ecma {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Crc64Ecma {
-    pub fn new() -> Self {
-        Self { crc: 0 }
-    }
-
-    pub fn update(&mut self, bytes: &[u8]) {
-        let table = crc_table();
-        let mut crc = self.crc;
-        for &b in bytes {
-            let idx = ((crc >> 56) as u8) ^ b;
-            crc = (crc << 8) ^ table[idx as usize];
-        }
-        self.crc = crc;
-    }
-
-    pub fn finalize(&self) -> u64 {
-        self.crc
-    }
-}
-
-/// One-shot CRC-64/ECMA-182 of `bytes`; see [`Crc64Ecma`].
-pub fn crc64_ecma(bytes: &[u8]) -> u64 {
-    let mut hasher = Crc64Ecma::new();
-    hasher.update(bytes);
-    hasher.finalize()
-}
-
-#[cfg(test)]
-fn bitwise_crc64_ecma(bytes: &[u8]) -> u64 {
-    let mut crc = 0u64;
-    for &byte in bytes {
-        crc ^= (byte as u64) << 56;
-        for _ in 0..8 {
-            if (crc & 0x8000_0000_0000_0000) != 0 {
-                crc = (crc << 1) ^ CRC64_ECMA_POLY;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crc64_table_matches_bitwise() {
-        let samples: &[&[u8]] = &[
-            b"",
-            b"x",
-            b"123456789",
-            b"The quick brown fox jumps over the lazy dog",
-            &[0u8; 256],
-        ];
-        for s in samples {
-            assert_eq!(crc64_ecma(s), bitwise_crc64_ecma(s), "input={s:?}");
-        }
-    }
-
-    #[test]
-    fn crc64_streaming_matches_one_shot() {
-        let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let mut hasher = Crc64Ecma::new();
-        for chunk in data.chunks(37) {
-            hasher.update(chunk);
-        }
-        assert_eq!(hasher.finalize(), crc64_ecma(&data));
     }
 }
