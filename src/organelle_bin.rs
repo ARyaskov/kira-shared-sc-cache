@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use thiserror::Error;
 
+use crate::atomic::{replace_atomically, temp_sibling_path};
 use crate::blocks::{
     BLOCK_ENTRY_SIZE, BLOCK_NAME_MAX, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput,
     LayerMeta, LayerValues, Provenance,
@@ -798,56 +799,27 @@ pub fn write_shared_cache(
         &block_sizes,
     )?;
 
-    let tmp_path = temp_sibling_path(path)?;
-    let result = write_cache_file(
-        &tmp_path,
+    let tmp_path =
+        temp_sibling_path(path).ok_or_else(|| format_error(path, "cache path has no file name"))?;
+    replace_atomically(
         path,
-        input,
-        &genes_table,
-        &barcodes_table,
-        &blocks,
-        &layout,
-    )
-    .and_then(|()| {
-        std::fs::rename(&tmp_path, path).map_err(|source| SharedCacheError::Io {
+        &tmp_path,
+        |tmp| {
+            write_cache_file(
+                tmp,
+                path,
+                input,
+                &genes_table,
+                &barcodes_table,
+                &blocks,
+                &layout,
+            )
+        },
+        |source| SharedCacheError::Io {
             path: path.to_path_buf(),
             source,
-        })
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-        return result;
-    }
-    sync_parent_dir(path);
-    Ok(())
-}
-
-/// Temporary file next to `path` so that the final `rename` stays on one
-/// filesystem and is atomic.
-pub(crate) fn temp_sibling_path(path: &Path) -> Result<PathBuf, SharedCacheError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| format_error(path, "cache path has no file name"))?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    Ok(path.with_file_name(tmp_name))
-}
-
-/// Best-effort durability of the directory entry created by `rename`.
-pub(crate) fn sync_parent_dir(path: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })
-    {
-        let _ = dir.sync_all();
-    }
-    #[cfg(not(unix))]
-    let _ = path;
+        },
+    )
 }
 
 /// Serialize the cache into `tmp_path`; `path` is only used for error context.

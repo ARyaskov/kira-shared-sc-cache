@@ -1,3 +1,4 @@
+pub(crate) mod atomic;
 pub mod blocks;
 pub(crate) mod bytes;
 pub mod crc64;
