@@ -60,7 +60,10 @@ fn temp_file(label: &str) -> TempPath {
     TempPath::file("kira_shared_org", label)
 }
 
-fn tiny_input() -> (Vec<String>, Vec<String>, Vec<u64>, Vec<u32>, Vec<u32>) {
+/// `(genes, barcodes, col_ptr, row_idx, values)` of the 3x2 test matrix.
+type TinyInput = (Vec<String>, Vec<String>, Vec<u64>, Vec<u32>, Vec<u32>);
+
+fn tiny_input() -> TinyInput {
     let genes = vec!["G1".to_string(), "G2".to_string(), "G3".to_string()];
     let barcodes = vec!["C1".to_string(), "C2".to_string()];
     // CSC for a 3×2 matrix:

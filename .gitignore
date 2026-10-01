@@ -24,3 +24,6 @@ Cargo.lock
 .idea/
 out/
 data/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/

@@ -52,8 +52,9 @@ pub(crate) fn parse_string_table(
 
 /// Zero-copy view of a validated string table.
 ///
-/// Construct with [`StringTableView::validate`] (once, at open time) and
-/// rebuild cheaply with [`StringTableView::from_validated`] afterwards.
+/// Obtained from the cache accessors (`genes()`, `barcodes()`, ...). The
+/// table is validated once when the file is opened; views are rebuilt in
+/// O(1) from the stored byte range on every call.
 #[derive(Clone, Copy)]
 pub struct StringTableView<'a> {
     /// `offsets[count + 1]` as raw little-endian bytes.

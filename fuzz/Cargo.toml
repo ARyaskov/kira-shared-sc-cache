@@ -1,0 +1,29 @@
+[package]
+name = "kira-shared-sc-cache-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kira-shared-sc-cache = { path = ".." }
+
+[[bin]]
+name = "organelle_read"
+path = "fuzz_targets/organelle_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "expr_read"
+path = "fuzz_targets/expr_read.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]
