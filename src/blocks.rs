@@ -86,7 +86,9 @@ impl LayerDtype {
 /// are allowed (the layer may be sparser than the main matrix).
 #[derive(Debug, Clone, Copy)]
 pub enum LayerInput<'a> {
+    /// Integer counts.
     U32(&'a [u32]),
+    /// Real-valued counts, every entry finite.
     F32(&'a [f32]),
 }
 
@@ -96,21 +98,27 @@ pub enum LayerInput<'a> {
 /// layers, `u32`) and `ambient_corrected` (`f32`).
 #[derive(Debug, Clone, Copy)]
 pub struct Layer<'a> {
+    /// Layer name, 1..=32 bytes of UTF-8, unique within the file.
     pub name: &'a str,
+    /// One value per structural non-zero, in `row_idx` order.
     pub values: LayerInput<'a>,
 }
 
 /// Name and element type of a stored layer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerMeta {
+    /// Layer name.
     pub name: String,
+    /// Element type of the stored values.
     pub dtype: LayerDtype,
 }
 
 /// Zero-copy view of a stored layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LayerValues<'a> {
+    /// Integer counts.
     U32(&'a [u32]),
+    /// Real-valued counts.
     F32(&'a [f32]),
 }
 
@@ -170,6 +178,7 @@ impl BlockEntry {
 /// read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MatrixState {
+    /// Not recorded.
     #[default]
     Unknown,
     /// All barcodes, including empty droplets (`raw_feature_bc_matrix`).
@@ -210,8 +219,11 @@ pub struct Provenance {
     pub genome_build: Option<String>,
     /// Library chemistry, e.g. `10x 3' v3`, `10x 5' v2`, `snRNA-seq`.
     pub chemistry: Option<String>,
+    /// Raw (all droplets) or filtered (called cells).
     pub matrix_state: MatrixState,
+    /// Files the matrix was built from, in producer order.
     pub sources: Vec<SourceFile>,
+    /// Producer-defined keys; must not collide with the reserved keys.
     pub extra: BTreeMap<String, String>,
 }
 

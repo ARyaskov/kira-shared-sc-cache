@@ -31,10 +31,14 @@ const WRITE_BUF: usize = 1 << 20;
 /// What one column (sample) of the matrix represents.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum ExprCacheMode {
+    /// Not recorded.
     #[default]
     Unknown,
+    /// One column per sample / library (pseudo-bulk).
     Sample,
+    /// One column per cluster.
     Cluster,
+    /// One column per cell.
     Cell,
 }
 
@@ -96,10 +100,14 @@ impl ExprTransformKind {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 #[repr(u32)]
 pub enum LogBase {
+    /// No logarithm applied.
     #[default]
     None = 0,
+    /// Natural logarithm (`ln`).
     Natural = 1,
+    /// Base-2 logarithm.
     Log2 = 2,
+    /// Base-10 logarithm.
     Log10 = 10,
 }
 
@@ -121,6 +129,7 @@ impl LogBase {
 /// CPM with CP10K values, two silent errors that corrupt downstream scores.
 #[derive(Debug, Copy, Clone, PartialEq, Default)]
 pub struct ExprTransform {
+    /// Transformation family.
     pub kind: ExprTransformKind,
     /// Target column sum after size-factor normalization (1e4 for CP10K,
     /// 1e6 for CPM). `0` means "size factors without a fixed target" or
@@ -128,10 +137,12 @@ pub struct ExprTransform {
     pub scale_factor: f32,
     /// Constant added before the logarithm (`1` for `log1p`).
     pub pseudocount: f32,
+    /// Logarithm base; `None` unless `kind` is `LogNormalized`.
     pub log_base: LogBase,
 }
 
 impl ExprTransform {
+    /// Transform not recorded (what legacy files report).
     pub const UNKNOWN: Self = Self {
         kind: ExprTransformKind::Unknown,
         scale_factor: 0.0,
@@ -139,6 +150,7 @@ impl ExprTransform {
         log_base: LogBase::None,
     };
 
+    /// Untransformed counts.
     pub const RAW_COUNTS: Self = Self {
         kind: ExprTransformKind::RawCounts,
         scale_factor: 0.0,
@@ -200,27 +212,56 @@ impl ExprTransform {
     }
 }
 
+/// Errors of the `expr.bin` reader and writer.
 #[derive(Debug, Error)]
 pub enum ExprBinError {
+    /// The operating system refused a read, write, map or rename.
     #[error("I/O error reading {path:?}: {source}")]
     Io {
+        /// Cache path the operation targeted.
         path: PathBuf,
+        /// Underlying OS error.
         source: std::io::Error,
     },
+    /// The file does not start with the `expr.bin` magic.
     #[error("invalid expr magic in {path:?}")]
-    InvalidMagic { path: PathBuf },
+    InvalidMagic {
+        /// Cache path.
+        path: PathBuf,
+    },
+    /// The file declares a version this crate cannot read.
     #[error("unsupported expr version {version} in {path:?}")]
-    UnsupportedVersion { path: PathBuf, version: u32 },
+    UnsupportedVersion {
+        /// Cache path.
+        path: PathBuf,
+        /// Version found in the header.
+        version: u32,
+    },
+    /// The file is shorter than its header.
     #[error("truncated expr cache {path:?}")]
-    Truncated { path: PathBuf },
+    Truncated {
+        /// Cache path.
+        path: PathBuf,
+    },
+    /// Dimensions and byte counts disagree (on write: `values.len()` is not
+    /// `genes * samples`; on read: the file size does not match the header).
     #[error("size mismatch in {path:?}: expected {expected} bytes, got {actual}")]
     SizeMismatch {
+        /// Cache path.
         path: PathBuf,
+        /// Size implied by the dimensions.
         expected: usize,
+        /// Size actually present.
         actual: usize,
     },
+    /// Any other violation of the format contract.
     #[error("expr cache format error in {path:?}: {message}")]
-    Format { path: PathBuf, message: String },
+    Format {
+        /// Cache path.
+        path: PathBuf,
+        /// What was violated.
+        message: String,
+    },
 }
 
 fn format_error(path: &Path, message: impl Into<String>) -> ExprBinError {
@@ -233,11 +274,15 @@ fn format_error(path: &Path, message: impl Into<String>) -> ExprBinError {
 /// Input for [`write_expr_bin_with_metadata`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExprBinWriteInput<'a> {
+    /// Number of rows.
     pub genes: usize,
+    /// Number of columns.
     pub samples: usize,
     /// Row-major `genes x samples`, every value finite.
     pub values: &'a [f32],
+    /// What a column represents.
     pub mode: ExprCacheMode,
+    /// How the values were derived from counts.
     pub transform: ExprTransform,
     /// One name per row (gene). Optional.
     pub gene_names: Option<&'a [String]>,
@@ -277,6 +322,7 @@ impl ExprBinMmap {
         self.samples
     }
 
+    /// What a column represents.
     pub fn mode(&self) -> ExprCacheMode {
         self.mode
     }
@@ -323,6 +369,8 @@ impl ExprBinMmap {
     }
 }
 
+/// Write a matrix with unknown mode and transform; see
+/// [`write_expr_bin_with_metadata`].
 pub fn write_expr_bin(
     path: &Path,
     genes: usize,
@@ -332,6 +380,8 @@ pub fn write_expr_bin(
     write_expr_bin_with_mode(path, genes, samples, values, ExprCacheMode::Unknown)
 }
 
+/// Write a matrix with the given mode and an unknown transform; see
+/// [`write_expr_bin_with_metadata`].
 pub fn write_expr_bin_with_mode(
     path: &Path,
     genes: usize,
@@ -392,6 +442,7 @@ fn canonical_layout(
     })
 }
 
+/// Validate `input` and write it atomically to `path` as format version 2.
 pub fn write_expr_bin_with_metadata(
     path: &Path,
     input: &ExprBinWriteInput<'_>,
@@ -536,6 +587,7 @@ fn write_file(
     file.sync_all().map_err(io)
 }
 
+/// Map and fully validate an `expr.bin` file (version 1 or 2).
 pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
     let io = |source| ExprBinError::Io {
         path: path.to_path_buf(),

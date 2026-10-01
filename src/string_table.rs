@@ -126,6 +126,7 @@ impl<'a> StringTableView<'a> {
         self.offsets.len() / 4 - 1
     }
 
+    /// Whether the table has no entries.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -140,6 +141,7 @@ impl<'a> StringTableView<'a> {
         Some(std::str::from_utf8(&self.blob[start..end]).expect("validated at open"))
     }
 
+    /// Iterate over the entries in order.
     pub fn iter(&self) -> Iter<'a> {
         Iter {
             table: *self,

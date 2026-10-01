@@ -1,3 +1,5 @@
+//! `kira-organelle.bin`: shared CSC count-matrix cache (see CACHE_FILE.md).
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fs::File;
@@ -33,15 +35,25 @@ const ENDIAN_TAG: u32 = 0x1234_5678;
 
 const WRITE_BUF: usize = 1 << 20;
 
+/// Errors of the `kira-organelle.bin` reader and writer.
 #[derive(Debug, Error)]
 pub enum SharedCacheError {
+    /// The operating system refused a read, write, map or rename.
     #[error("I/O error in {path:?}: {source}")]
     Io {
+        /// Cache path the operation targeted.
         path: PathBuf,
+        /// Underlying OS error.
         source: std::io::Error,
     },
+    /// The file (or the input to be written) violates the format contract.
     #[error("cache format error in {path:?}: {message}")]
-    Format { path: PathBuf, message: String },
+    Format {
+        /// Cache path the operation targeted.
+        path: PathBuf,
+        /// What was violated.
+        message: String,
+    },
 }
 
 /// Memory-mapped, validated view of a `kira-organelle.bin` file.
@@ -215,16 +227,29 @@ impl SharedCacheMmap {
     }
 }
 
+/// Owned copy of the base matrix, detached from the mapping.
+///
+/// Optional blocks are not copied; open the file with
+/// [`mmap_shared_cache`] to read them.
 #[derive(Debug, Clone)]
 pub struct SharedCacheOwned {
+    /// Path the data was read from.
     pub path: PathBuf,
+    /// Number of genes (rows).
     pub n_genes: u64,
+    /// Number of cells (columns).
     pub n_cells: u64,
+    /// Number of structural non-zeros.
     pub nnz: u64,
+    /// Gene display names, one per row.
     pub genes: Vec<String>,
+    /// Cell barcodes, one per column.
     pub barcodes: Vec<String>,
+    /// CSC column pointers, `n_cells + 1` entries.
     pub col_ptr: Vec<u64>,
+    /// CSC row indices, `nnz` entries.
     pub row_idx: Vec<u32>,
+    /// Raw counts, `nnz` entries, parallel to `row_idx`.
     pub values_u32: Vec<u32>,
 }
 
@@ -234,10 +259,13 @@ pub struct SharedCacheOwned {
 pub struct SharedCacheWriteInput<'a> {
     /// Gene symbols (or the best available display name), one per row.
     pub genes: &'a [String],
-    /// Cell barcodes, one per column.
+    /// Cell barcodes, one per column, unique.
     pub barcodes: &'a [String],
+    /// CSC column pointers, `n_cells + 1` entries, `col_ptr[0] == 0`.
     pub col_ptr: &'a [u64],
+    /// CSC row indices, strictly increasing inside each column.
     pub row_idx: &'a [u32],
+    /// Raw counts, parallel to `row_idx`, every entry `>= 1`.
     pub values_u32: &'a [u32],
     /// Stable feature identifiers, one per row, unique (block `FeatureIds`).
     pub feature_ids: Option<&'a [String]>,
@@ -256,13 +284,19 @@ pub struct SharedCacheWriteInput<'a> {
 /// the payload: only the 256-byte header is read and its CRC checked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedCacheHeader {
+    /// Format major version (always 1 for files this crate accepts).
     pub version_major: u16,
+    /// Format minor version as written by the producer.
     pub version_minor: u16,
+    /// Number of genes (rows).
     pub n_genes: u64,
+    /// Number of cells (columns).
     pub n_cells: u64,
+    /// Number of structural non-zeros.
     pub nnz: u64,
     /// Number of optional blocks (0 for formats before 1.2).
     pub n_blocks: u64,
+    /// Total file size recorded in the header (equal to the actual size).
     pub file_bytes: u64,
     /// Payload checksum recorded in the header; `None` for format 1.0.
     /// Not verified here, see [`mmap_shared_cache`].
@@ -294,6 +328,8 @@ pub fn validate_dimensions(path: &Path) -> Result<(u64, u64), SharedCacheError> 
     Ok((header.n_genes, header.n_cells))
 }
 
+/// Open with [`mmap_shared_cache`] and copy the base matrix into owned
+/// vectors.
 pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCacheError> {
     let mapped = mmap_shared_cache(path)?;
     let col_ptr = mapped.col_ptr().to_vec();
@@ -333,6 +369,7 @@ pub enum AccessPattern {
 /// the zero-copy accessors memory-safe always run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SharedCacheOpenOptions {
+    /// `madvise` hint applied once validation has finished.
     pub access: AccessPattern,
     /// Verify `data_crc64` over the whole payload (formats 1.1+).
     pub verify_checksum: bool,
@@ -371,6 +408,11 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
     mmap_shared_cache_with(path, &SharedCacheOpenOptions::STRICT)
 }
 
+/// Map and validate a cache according to `options`.
+///
+/// Always performed: header CRC, canonical section and block layout,
+/// bounds and string-table structure. Subject to `options`: payload
+/// checksum, CSC scan, uniqueness, statistics and layer checks.
 pub fn mmap_shared_cache_with(
     path: &Path,
     options: &SharedCacheOpenOptions,
@@ -933,6 +975,11 @@ fn build_blocks<'a>(
     Ok(blocks)
 }
 
+/// Validate `input` and write it atomically to `path` in the newest format
+/// version (temporary sibling file, fsync, rename).
+///
+/// The summary-statistics blocks are always written; feature identity,
+/// provenance and layers only when supplied.
 pub fn write_shared_cache(
     path: &Path,
     input: &SharedCacheWriteInput<'_>,

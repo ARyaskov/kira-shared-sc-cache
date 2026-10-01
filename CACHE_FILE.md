@@ -81,6 +81,25 @@ A zero-length section (for example `row_idx` and `values_u32` when
 `nnz == 0`) is still assigned an aligned offset, which may coincide with
 `file_bytes`; readers MUST accept it.
 
+## 3a. String tables
+
+Gene names, barcodes and several blocks use one encoding:
+
+```c
+struct StringTable {
+  u32 count;
+  u32 offsets[count + 1];   // byte offsets into blob; offsets[0] == 0,
+                            // non-decreasing, offsets[count] == blob length
+  u8  blob[];               // concatenated UTF-8, no separators, no NULs required
+};
+```
+
+Entry `i` is `blob[offsets[i] .. offsets[i + 1]]`; empty strings are legal.
+The whole blob MUST be valid UTF-8 and every offset MUST fall on a character
+boundary, so a reader can serve entries without copying. `table_bytes` in
+the header (or `bytes` in a block entry) is exactly `4 + 4 * (count + 1) +
+blob length`.
+
 ## 4. Header (v1, 256 bytes)
 
 Conceptual C layout:

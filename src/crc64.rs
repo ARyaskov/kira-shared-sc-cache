@@ -47,10 +47,12 @@ impl Default for Crc64Ecma {
 }
 
 impl Crc64Ecma {
+    /// Start a new checksum (initial value 0).
     pub fn new() -> Self {
         Self { crc: 0 }
     }
 
+    /// Feed `bytes`; may be called any number of times.
     pub fn update(&mut self, bytes: &[u8]) {
         let t = crc_tables();
         let mut crc = self.crc;
@@ -73,6 +75,7 @@ impl Crc64Ecma {
         self.crc = crc;
     }
 
+    /// Checksum of everything fed so far (no final XOR).
     pub fn finalize(&self) -> u64 {
         self.crc
     }

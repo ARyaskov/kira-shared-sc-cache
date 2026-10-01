@@ -1,3 +1,7 @@
+#![doc = include_str!("../README.md")]
+#![warn(missing_docs)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
 pub(crate) mod atomic;
 pub mod blocks;
 pub(crate) mod bytes;
