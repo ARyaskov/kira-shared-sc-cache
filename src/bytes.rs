@@ -3,8 +3,6 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 
-use memmap2::Mmap;
-
 /// Every section starts on a 64-byte boundary.
 pub(crate) const ALIGNMENT: usize = 64;
 pub(crate) const ZERO_PAD: [u8; ALIGNMENT] = [0u8; ALIGNMENT];
@@ -27,18 +25,19 @@ pub(crate) fn le_bytes<T: LeBytes>(data: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) }
 }
 
-/// Reinterpret a validated byte range of the mapping as a `&[T]` slice.
+/// Reinterpret a validated byte range of a buffer (normally the mapping) as
+/// a `&[T]` slice.
 ///
 /// # Safety
 ///
-/// `range` must lie inside `mmap`, start on an `align_of::<T>()` boundary
+/// `range` must lie inside `bytes`, start on an `align_of::<T>()` boundary
 /// and have a length that is a multiple of `size_of::<T>()`. Every bit
 /// pattern must be a valid `T` (true for the `LeBytes` scalars).
 pub(crate) unsafe fn section_slice<'a, T: LeBytes>(
-    mmap: &'a Mmap,
+    bytes: &'a [u8],
     range: &Range<usize>,
 ) -> &'a [T] {
-    let bytes = &mmap[range.clone()];
+    let bytes = &bytes[range.clone()];
     debug_assert_eq!((bytes.as_ptr() as usize) % std::mem::align_of::<T>(), 0);
     debug_assert_eq!(bytes.len() % std::mem::size_of::<T>(), 0);
     // SAFETY: guaranteed by the caller contract above.
@@ -135,4 +134,64 @@ pub(crate) fn read_f32(buf: &[u8], offset: usize) -> f32 {
     let mut arr = [0u8; 4];
     arr.copy_from_slice(&buf[offset..offset + 4]);
     f32::from_le_bytes(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A byte buffer whose start is 64-byte aligned, like a page-aligned mmap.
+    #[repr(C, align(64))]
+    struct Aligned([u8; 128]);
+
+    #[test]
+    fn le_bytes_matches_to_le_bytes() {
+        let words = [1u64, 0x0102_0304_0506_0708, u64::MAX];
+        let expected: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(le_bytes(&words), expected.as_slice());
+        let floats = [1.5f32, -0.0];
+        let expected: Vec<u8> = floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+        assert_eq!(le_bytes(&floats), expected.as_slice());
+        assert!(le_bytes::<u32>(&[]).is_empty());
+    }
+
+    #[test]
+    fn section_slice_roundtrips_through_bytes() {
+        let mut buf = Aligned([0u8; 128]);
+        let words = [7u64, 8, 9];
+        buf.0[64..88].copy_from_slice(le_bytes(&words));
+        let floats = [0.25f32, 2.0];
+        buf.0[..8].copy_from_slice(le_bytes(&floats));
+        // SAFETY: 64-byte aligned buffer, ranges in bounds and sized as
+        // whole elements.
+        let back: &[u64] = unsafe { section_slice(&buf.0, &(64..88)) };
+        assert_eq!(back, &words);
+        let back: &[f32] = unsafe { section_slice(&buf.0, &(0..8)) };
+        assert_eq!(back, &floats);
+        let empty: &[u32] = unsafe { section_slice(&buf.0, &(128..128)) };
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn helpers_check_bounds_and_overflow() {
+        assert_eq!(check_range(&[0u8; 10], 2, 8, "x"), Ok(2..10));
+        assert!(check_range(&[0u8; 10], 2, 9, "x").is_err());
+        assert!(check_range(&[0u8; 10], usize::MAX, 1, "x").is_err());
+        assert_eq!(aligned_end(0, 256), Some(256));
+        assert_eq!(aligned_end(256, 1), Some(320));
+        assert_eq!(aligned_end(usize::MAX - 1, 1), None);
+        assert_eq!(to_usize(5, "v"), Ok(5));
+        #[cfg(target_pointer_width = "32")]
+        assert!(to_usize(u64::MAX, "v").is_err());
+        let mut buf = [0u8; 18];
+        write_u16(&mut buf, 0, 0x0102);
+        write_u32(&mut buf, 2, 0x0304_0506);
+        write_u64(&mut buf, 6, 0x0708_090a_0b0c_0d0e);
+        write_f32(&mut buf, 14, 1.0);
+        assert_eq!(read_u16(&buf, 0), 0x0102);
+        assert_eq!(read_u32(&buf, 2), 0x0304_0506);
+        assert_eq!(read_u64(&buf, 6), 0x0708_090a_0b0c_0d0e);
+        assert_eq!(read_f32(&buf, 14), 1.0);
+        assert_eq!(&buf[..2], &[0x02, 0x01], "little-endian on disk");
+    }
 }
