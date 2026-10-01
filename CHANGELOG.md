@@ -7,10 +7,19 @@ semantic versioning. On-disk format versions are tracked separately in
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.3.0] - 2026-10-01
+
 Breaking release: both on-disk formats and the public API changed. Existing
 `kira-organelle.bin` files (formats 1.0 and 1.1) and `expr.bin` files
 (version 1) remain readable, but should be regenerated to gain checksums,
 metadata and statistics.
+
+Migration from 0.2.x: replace field access on `SharedCacheMmap` /
+`ExprBinMmap` with the accessor methods, call `.to_vec()` where owned
+`Vec<String>` name lists are needed, and add `..Default::default()` to
+`SharedCacheWriteInput` literals.
 
 ### Added
 
