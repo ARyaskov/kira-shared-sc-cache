@@ -227,6 +227,7 @@ pub fn mmap_shared_cache_with(
     }
 
     Ok(SharedCacheMmap {
+        assays: Default::default(),
         validation: ValidationStatus {
             checksum_verified: options.verify_checksum,
             content_verified: options.validate_content,

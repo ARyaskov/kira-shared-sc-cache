@@ -82,6 +82,7 @@ pub enum SharedCacheError {
 /// invariants cannot be broken after construction.
 #[derive(Debug)]
 pub struct SharedCacheMmap {
+    pub(crate) assays: std::sync::OnceLock<crate::modality::AssayIndex>,
     validation: ValidationStatus,
     mmap: Mmap,
     n_genes: usize,

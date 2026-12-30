@@ -93,3 +93,36 @@ fn reject_blank_types_without_restricting_the_vocabulary() {
             .contains("blank feature type")
     );
 }
+
+#[test]
+fn prepared_queries_follow_each_snapshot_and_handle_empty_cells() {
+    let path = common::TempPath::file("cache", "index");
+    let create = |types: &[String]| {
+        let input = SharedCacheWriteInput {
+            genes: &["A".into(), "B".into(), "C".into()],
+            barcodes: &["1".into(), "2".into()],
+            col_ptr: &[0, 3, 3],
+            row_idx: &[0, 1, 2],
+            values_u32: &[11, 13, 17],
+            feature_types: Some(types),
+            ..Default::default()
+        };
+        write_shared_cache(&path, &input).unwrap();
+        mmap_shared_cache(&path).unwrap()
+    };
+    let first = create(&["RNA".into(), "RNA".into(), "ADT".into()]);
+    let adt = first.modality("ADT").unwrap();
+    let second = create(&["ADT".into(), "RNA".into(), "RNA".into()]);
+    assert_eq!(adt.cell_libsize(0), Ok(17));
+    assert_eq!(second.modality("ADT").unwrap().cell_libsize(0), Ok(11));
+    assert_eq!(adt.cell_n_detected(1), Ok(0));
+    assert_eq!(
+        adt.cell_n_detected(usize::MAX),
+        Err(ModalityError::InvalidCell)
+    );
+    assert_eq!(adt.cell_libsize(2), Err(ModalityError::InvalidCell));
+    assert_eq!(first.cell_libsize_for("RNA").unwrap(), [24, 0]);
+    assert_eq!(first.cell_n_detected_for(0, "RNA"), Ok(2));
+    assert_eq!(first.cell_n_detected_for(0, "ADT"), Ok(1));
+    assert_eq!(adt.stats(), first.modality_stats("ADT").unwrap());
+}

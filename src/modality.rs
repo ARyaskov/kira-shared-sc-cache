@@ -1,5 +1,6 @@
 //! Modality-specific summaries. Counts are meaningful only within a declared assay.
 use crate::SharedCacheMmap;
+use std::collections::HashMap;
 use thiserror::Error;
 
 /// A query could not establish the identity or validity of its features.
@@ -42,51 +43,120 @@ impl SharedCacheMmap {
         Ok(rows)
     }
 
-    /// Compute both summaries in a single pass. Reuse this object for repeated cell queries.
-    pub fn modality_stats(&self, kind: &str) -> Result<ModalityStats, ModalityError> {
-        if !self.validation_status().content_verified {
-            return Err(ModalityError::Unverified);
-        }
-        let mut selected = vec![false; self.n_genes()];
-        for i in self.feature_indices_for(kind)? {
-            selected[i] = true;
-        }
-        let mut libsize = vec![0u64; self.n_cells()];
-        let mut detected = vec![0u32; self.n_cells()];
-        let rows = self.row_idx();
-        let values = self.values_u32();
-        for (cell, w) in self.col_ptr().windows(2).enumerate() {
-            for k in w[0] as usize..w[1] as usize {
-                if selected[rows[k] as usize] {
-                    libsize[cell] += u64::from(values[k]);
-                    detected[cell] += 1;
-                }
-            }
-        }
-        Ok(ModalityStats { libsize, detected })
-    }
-
-    /// Library sizes for one modality, in barcode order.
-    pub fn cell_libsize_for(&self, kind: &str) -> Result<Vec<u64>, ModalityError> {
-        Ok(self.modality_stats(kind)?.libsize)
-    }
-
-    /// Count detections in just one column. Use modality_stats for a complete matrix.
-    pub fn cell_n_detected_for(&self, cell: usize, kind: &str) -> Result<usize, ModalityError> {
-        if cell >= self.n_cells() {
-            return Err(ModalityError::InvalidCell);
-        }
+    /// Resolve the assay once for repeated queries. The index belongs to this
+    /// validated snapshot and uses one u32 per feature plus distinct labels.
+    pub fn modality(&self, kind: &str) -> Result<Modality<'_>, ModalityError> {
         if !self.validation_status().content_verified {
             return Err(ModalityError::Unverified);
         }
         let types = self.feature_types().ok_or(ModalityError::MissingTypes)?;
-        if kind.trim().is_empty() || !types.iter().any(|t| t == kind) {
-            return Err(ModalityError::Unknown(kind.to_owned()));
+        let index = self.assays.get_or_init(|| AssayIndex::new(types));
+        let code = *index
+            .codes
+            .get(kind)
+            .ok_or_else(|| ModalityError::Unknown(kind.into()))?;
+        Ok(Modality {
+            cache: self,
+            rows: &index.rows,
+            code,
+        })
+    }
+
+    /// Compute both summaries in a single pass through the CSC arrays.
+    pub fn modality_stats(&self, kind: &str) -> Result<ModalityStats, ModalityError> {
+        Ok(self.modality(kind)?.stats())
+    }
+
+    /// Library sizes for one modality, in barcode order.
+    pub fn cell_libsize_for(&self, kind: &str) -> Result<Vec<u64>, ModalityError> {
+        let assay = self.modality(kind)?;
+        Ok((0..self.n_cells())
+            .map(|cell| assay.totals(cell).0)
+            .collect())
+    }
+
+    /// Count detections in one column. Use modality_stats for all columns.
+    pub fn cell_n_detected_for(&self, cell: usize, kind: &str) -> Result<usize, ModalityError> {
+        if cell >= self.n_cells() {
+            return Err(ModalityError::InvalidCell);
         }
-        let ptr = self.col_ptr();
-        Ok(self.row_idx()[ptr[cell] as usize..ptr[cell + 1] as usize]
+        self.modality(kind)?.cell_n_detected(cell)
+    }
+}
+
+/// Intern repeated assay labels once, independently of row order.
+#[derive(Debug)]
+pub(crate) struct AssayIndex {
+    codes: HashMap<String, u32>,
+    rows: Vec<u32>,
+}
+impl AssayIndex {
+    fn new(types: crate::StringTableView<'_>) -> Self {
+        let mut codes = HashMap::new();
+        let mut rows = Vec::with_capacity(types.len());
+        for label in types.iter() {
+            let id = match codes.get(label) {
+                Some(&id) => id,
+                None => {
+                    // String table counts are bounded by u32 on disk.
+                    let id = codes.len() as u32;
+                    codes.insert(label.to_owned(), id);
+                    id
+                }
+            };
+            rows.push(id);
+        }
+        Self { codes, rows }
+    }
+}
+
+/// Prepared assay restricted to the feature order of one immutable matrix.
+#[derive(Debug, Clone, Copy)]
+pub struct Modality<'a> {
+    cache: &'a SharedCacheMmap,
+    rows: &'a [u32],
+    code: u32,
+}
+impl Modality<'_> {
+    #[inline]
+    fn positions(&self, cell: usize) -> std::ops::Range<usize> {
+        let ptr = self.cache.col_ptr();
+        ptr[cell] as usize..ptr[cell + 1] as usize
+    }
+    fn totals(&self, cell: usize) -> (u64, u32) {
+        let rows = self.cache.row_idx();
+        let counts = self.cache.values_u32();
+        let (mut total, mut detected) = (0, 0);
+        for k in self.positions(cell) {
+            if self.rows[rows[k] as usize] == self.code {
+                total += u64::from(counts[k]);
+                detected += 1;
+            }
+        }
+        (total, detected)
+    }
+    /// Library size for one zero-based cell index.
+    pub fn cell_libsize(&self, cell: usize) -> Result<u64, ModalityError> {
+        if cell >= self.cache.n_cells() {
+            return Err(ModalityError::InvalidCell);
+        }
+        Ok(self.totals(cell).0)
+    }
+    /// Number of detected features, scanning only this column's row indices.
+    pub fn cell_n_detected(&self, cell: usize) -> Result<usize, ModalityError> {
+        if cell >= self.cache.n_cells() {
+            return Err(ModalityError::InvalidCell);
+        }
+        Ok(self.cache.row_idx()[self.positions(cell)]
             .iter()
-            .filter(|&&row| &types[row as usize] == kind)
+            .filter(|&&row| self.rows[row as usize] == self.code)
             .count())
+    }
+    /// All cells, in barcode order, including cells without a matching count.
+    pub fn stats(&self) -> ModalityStats {
+        let (libsize, detected) = (0..self.cache.n_cells())
+            .map(|cell| self.totals(cell))
+            .unzip();
+        ModalityStats { libsize, detected }
     }
 }
