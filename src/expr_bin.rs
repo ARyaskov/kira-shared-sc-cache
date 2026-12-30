@@ -2,6 +2,9 @@
 //! exact `u64` counts, a transform descriptor and optional axis names.
 //! See CACHE_FILE.md §6.
 
+mod dispatch;
+pub use dispatch::{TypedExprMmap, mmap_typed_expr, mmap_typed_expr_with};
+
 mod layout;
 mod reader;
 mod transform;

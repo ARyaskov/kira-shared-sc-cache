@@ -27,4 +27,6 @@ so the library size includes only the intended features.
 The migration script targets matrix `30ed486`, ATAC `eb05cbc` and spliceqc
 `8fc91bc`. It fails when a replacement is ambiguous. Apply the equivalent
 source changes in the consuming projects when switching their dependencies.
-Use the integer API for exact u64 expression values.
+The matrix CLI selects f32 or exact u64 from a single mapping, prints
+stable feature IDs by default, supports `var --symbols`, reports transform
+metadata in `inspect` and rejects integer accumulation overflow.

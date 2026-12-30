@@ -50,14 +50,53 @@ def update_matrix(root):
     path = "src/integration.rs"
     substitute(root, path, "cache.n_genes as u64, cache.n_cells as u64",
                "cache.n_genes() as u64, cache.n_cells() as u64")
-    substitute(root, path, "cache.genes as u64, cache.samples as u64",
-               "cache.genes() as u64, cache.samples() as u64")
-    substitute(root, path, "mode: cache.mode,", """mode: cache.mode(),
-        gene_names: cache.gene_names(),
-        sample_names: cache.sample_names(),""")
-    substitute(root, path, "pub mode: kira_shared_sc_cache::ExprCacheMode,", """pub mode: kira_shared_sc_cache::ExprCacheMode,
+    substitute(root, path, """pub struct ExpressionView<'a> {
+    pub shape: Shape,
+    pub data: &'a [f32],
+    pub mode: kira_shared_sc_cache::ExprCacheMode,
+}
+
+pub fn expression(cache: &kira_shared_sc_cache::ExprBinMmap) -> ExpressionView<'_> {
+    ExpressionView {
+        shape: Shape::new(cache.genes as u64, cache.samples as u64),
+        data: cache.values(),
+        mode: cache.mode,
+    }
+}""", """pub struct ExpressionView<'a, T = f32> {
+    pub shape: Shape,
+    pub data: &'a [T],
+    pub mode: kira_shared_sc_cache::ExprCacheMode,
+    pub transform: kira_shared_sc_cache::ExprTransform,
+    pub feature_ids: Option<kira_shared_sc_cache::StringTableView<'a>>,
     pub gene_names: Option<kira_shared_sc_cache::StringTableView<'a>>,
-    pub sample_names: Option<kira_shared_sc_cache::StringTableView<'a>>,""")
+    pub sample_names: Option<kira_shared_sc_cache::StringTableView<'a>>,
+}
+
+pub fn expression(cache: &kira_shared_sc_cache::ExprBinMmap) -> ExpressionView<'_> {
+    ExpressionView {
+        shape: Shape::new(cache.genes() as u64, cache.samples() as u64),
+        data: cache.values(),
+        mode: cache.mode(),
+        transform: cache.transform(),
+        feature_ids: cache.feature_ids(),
+        gene_names: cache.gene_names(),
+        sample_names: cache.sample_names(),
+    }
+}
+
+pub fn expression_counts(
+    cache: &kira_shared_sc_cache::expr_bin::counts::ExprCountsMmap,
+) -> ExpressionView<'_, u64> {
+    ExpressionView {
+        shape: Shape::new(cache.genes() as u64, cache.samples() as u64),
+        data: cache.values(),
+        mode: cache.mode(),
+        transform: kira_shared_sc_cache::ExprTransform::RAW_COUNTS,
+        feature_ids: cache.feature_ids(),
+        gene_names: cache.gene_names(),
+        sample_names: cache.sample_names(),
+    }
+}""")
     path = "src/execution/mod.rs"
     substitute(root, path, "                    | InputFormat::KiraCache\n            ))",
                "                    | InputFormat::KiraCache\n                    | InputFormat::ExprBin\n            ))")
@@ -70,38 +109,22 @@ def update_matrix(root):
     substitute(root, path, "&mapping.genes\n", "features\n")
     substitute(root, path, "for id in axis {", "for id in axis.iter() {")
     substitute(root, path, ".set(mapping.barcodes.clone())", ".set(barcodes.to_vec())")
-    substitute(root, path, '''    let shape = matrix.shape;
-    match &cli.command {
-        Command::Shape(_) => writeln!(stdout, "{}\\t{}", shape.rows, shape.cols)?,''',
-        '''    let shape = matrix.shape;
-    let input = cli.command.input();
-    if identity::needed(cli) {
-        if let Some(names) = matrix.gene_names {
-            input.resolved_features.set(names.to_vec()).map_err(|_| "feature axis already assigned")?;
-        }
-        if let Some(names) = matrix.sample_names {
-            input.resolved_observations.set(names.to_vec()).map_err(|_| "observation axis already assigned")?;
-        }
-    }
-    identity::resolve(cli, shape, Direction::Columns)?;
-    match &cli.command {
-        Command::Obs(_) | Command::Var(_) => {
-            let ids = if matches!(cli.command, Command::Obs(_)) {
-                matrix.sample_names
-            } else {
-                matrix.gene_names
-            };
-            if let Some(ids) = ids {
-                for id in ids.iter() {
-                    writeln!(stdout, "{id:?}")?;
-                }
-            } else {
-                return Err("expression cache has no names for the requested axis".into());
-            }
-        }
-        Command::Shape(_) => writeln!(stdout, "{}\\t{}", shape.rows, shape.cols)?,''')
-    substitute(root, path, "expr.bin supports inspect, shape, validate and sum",
-               "expr.bin supports inspect, shape, validate, sum, obs and var")
+    substitute(root, path, """            use kira_matrix::integration::{expression, kira_shared_sc_cache::mmap_expr_bin};
+            let mapping = mmap_expr_bin(&input.input)?;
+            execute_expression(cli, expression(&mapping), stdout)""", """            use kira_matrix::integration::{expression, expression_counts};
+            use kira_matrix::integration::kira_shared_sc_cache::expr_bin::{TypedExprMmap, mmap_typed_expr};
+            match mmap_typed_expr(&input.input)? {
+                TypedExprMmap::F32(mapping) => execute_expression(cli, expression(&mapping), stdout),
+                TypedExprMmap::U64(mapping) => execute_expression(cli, expression_counts(&mapping), stdout),
+            }""")
+    start = '#[cfg(feature = "kira")]\nfn execute_expression('
+    end = '#[cfg(feature = "kira")]\nfn mex_bundle('
+    execution = (root / path).read_text(encoding="utf-8")
+    old_expression = execution.split(start, 1)[1].split(end, 1)[0]
+    expression = Path(__file__).with_name("matrix_expr_command.rs").read_text(encoding="utf-8")
+    substitute(root, path, start + old_expression + end, expression + "\n" + end)
+    substitute(root, "src/execution/plan.rs", "            || input.symbols\n",
+               "            || (input.symbols && !matches!(format, InputFormat::ExprBin))\n")
 
     for path, values in [
         ("tests/interoperability.rs", "&[u32::MAX, 7, 4]"),
@@ -119,32 +142,8 @@ def update_matrix(root):
                'genes: &["shared".into(), "shared".into()],\n            feature_ids: Some(&["g2".into(), "g1".into()]),')
 
     with (root / "tests/interoperability.rs").open("a", encoding="utf-8") as tests:
-        tests.write(r'''
-#[cfg(feature = "kira")]
-#[test]
-fn expression_cache_preserves_named_axes() {
-    use kira_matrix::integration::kira_shared_sc_cache::{
-        ExprBinWriteInput, ExprCacheMode, ExprTransform, write_expr_bin_with_metadata,
-    };
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("expr.bin");
-    write_expr_bin_with_metadata(&file, &ExprBinWriteInput {
-        genes: 2, samples: 3, values: &[0.5, 1.0, 2.0, 4.0, 8.0, 16.0],
-        mode: ExprCacheMode::Sample, transform: ExprTransform::UNKNOWN,
-        gene_names: Some(&["002".into(), "001".into()]),
-        sample_names: Some(&["S3".into(), "S1".into(), "S2".into()]),
-    }).unwrap();
-    for (axis, expected) in [
-        ("obs", b"\"S3\"\n\"S1\"\n\"S2\"\n".as_slice()),
-        ("var", b"\"002\"\n\"001\"\n".as_slice()),
-    ] {
-        let result = Command::new(env!("CARGO_BIN_EXE_kira-matrix"))
-            .args([axis, "--input"]).arg(&file).output().unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert_eq!(result.stdout, expected);
-    }
-}
-''')
+        tests.write("\n")
+        tests.write(Path(__file__).with_name("matrix_expr_tests.rs").read_text(encoding="utf-8"))
 
 
 def update_atac(root):
@@ -313,7 +312,8 @@ def verify(args, staged, library, env):
             "kira-matrix": [
                 ("interoperability", "upstream_kira_buffers_are_borrowed_and_cache_cli_is_exact"),
                 ("interoperability", "expression_cache_public_sum_uses_dense_row_major_mapping"),
-                ("interoperability", "expression_cache_preserves_named_axes"),
+                ("interoperability", "expression_cache_preserves_ids_display_symbols_and_transform"),
+                ("interoperability", "exact_expression_cache_dispatch_and_checked_sums"),
                 ("consumers", "mex_and_shared_cache_agree_by_original_feature_and_barcode"),
                 ("scio_cli", "shared_cache_uses_embedded_keys_for_metadata_and_pseudobulk"),
             ],

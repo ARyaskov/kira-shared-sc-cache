@@ -29,7 +29,7 @@ pub struct ExprCountsWriteInput<'a> {
 pub struct ExprCountsMmap {
     // Internal metadata and byte ranges are shared with float expression files.
     // The float accessor is never used with this mapping.
-    inner: ExprBinMmap,
+    pub(super) inner: ExprBinMmap,
 }
 
 impl ExprCountsMmap {
@@ -121,6 +121,6 @@ pub fn mmap_expr_counts_with(
     policy: super::ExprOpenMode,
 ) -> Result<ExprCountsMmap, ExprBinError> {
     Ok(ExprCountsMmap {
-        inner: open_dense(path, ValueType::U64, policy)?,
+        inner: open_dense(path, Some(ValueType::U64), policy)?.1,
     })
 }

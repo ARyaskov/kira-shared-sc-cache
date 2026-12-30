@@ -15,14 +15,14 @@ pub enum ExprOpenMode {
 }
 /// Map with an explicit validation policy. Keep the underlying file immutable.
 pub fn mmap_expr_bin_with(path: &Path, policy: ExprOpenMode) -> Result<ExprBinMmap, ExprBinError> {
-    open_dense(path, ValueType::F32, policy)
+    open_dense(path, Some(ValueType::F32), policy).map(|(_, mapping)| mapping)
 }
 
 pub(super) fn open_dense(
     path: &Path,
-    value_type: ValueType,
+    expected_type: Option<ValueType>,
     policy: ExprOpenMode,
-) -> Result<ExprBinMmap, ExprBinError> {
+) -> Result<(ValueType, ExprBinMmap), ExprBinError> {
     let io = |source| ExprBinError::Io {
         path: path.to_path_buf(),
         source,
@@ -85,10 +85,16 @@ pub(super) fn open_dense(
     if flags & !(MODE_MASK | HAS_IDS | U64_COUNTS) != 0 {
         return Err(format_error(path, "unknown flag bits set"));
     }
-    if flags & U64_COUNTS != value_type.flag() {
+    let value_type = match flags & U64_COUNTS {
+        0 => ValueType::F32,
+        _ => ValueType::U64,
+    };
+    if let Some(expected) = expected_type
+        && value_type != expected
+    {
         return Err(format_error(
             path,
-            match value_type {
+            match expected {
                 ValueType::F32 => "expected f32 expression values, found u64 counts",
                 ValueType::U64 => "expected u64 counts, found f32 expression values",
             },
@@ -217,20 +223,23 @@ pub(super) fn open_dense(
         validate_unique(path, names.iter())?;
     }
 
-    Ok(ExprBinMmap {
-        mmap,
-        genes,
-        samples,
-        mode,
-        transform,
-        values_range,
-        gene_names_table,
-        feature_ids_table,
-        sample_names_table,
-        data_crc64: expected_data_crc,
-        validation: crate::organelle_bin::ValidationStatus {
-            checksum_verified: strict,
-            content_verified: strict,
+    Ok((
+        value_type,
+        ExprBinMmap {
+            mmap,
+            genes,
+            samples,
+            mode,
+            transform,
+            values_range,
+            gene_names_table,
+            feature_ids_table,
+            sample_names_table,
+            data_crc64: expected_data_crc,
+            validation: crate::organelle_bin::ValidationStatus {
+                checksum_verified: strict,
+                content_verified: strict,
+            },
         },
-    })
+    ))
 }
