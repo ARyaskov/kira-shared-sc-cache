@@ -326,3 +326,10 @@ Use the optional provenance keys `count_method`, `count_unit`,
 `annotation_release`, `kref_assembly_id`, `kref_annotation_id` and
 `filter_parameters` for the counting protocol, units, release, reference
 identities and exact filters. Preserve unfamiliar metadata on transfer.
+
+### 6.3 Count semantics
+
+See [Dense expression counts](EXPR_COUNTS.md) for the exact integer variant,
+the estimated-count descriptor and validation rules. Version 1 inputs with
+non-finite values are rejected. For Scanpy use an explicit target sum of
+10,000 followed by natural log1p to match the LOG1P_CP10K preset.

@@ -17,6 +17,8 @@ use crate::bytes::{
 use crate::crc64::{Crc64Ecma, crc64_ecma};
 use crate::string_table::{StringTableView, encode_string_table};
 
+pub mod counts;
+
 const MAGIC: &[u8; 8] = b"KIRAMTX\0";
 /// Format version written by this crate.
 const VERSION: u32 = 2;
@@ -70,7 +72,7 @@ pub enum ExprTransformKind {
     /// Not recorded (legacy files, or producer did not say).
     #[default]
     Unknown = 0,
-    /// Raw counts, possibly summed over cells.
+    /// Nonnegative observed integer counts, possibly summed over cells.
     RawCounts = 1,
     /// Counts divided by a per-column size factor and multiplied by
     /// `scale_factor` (e.g. CPM, CP10K); no log.
@@ -81,6 +83,8 @@ pub enum ExprTransformKind {
     /// Centered / scaled values (e.g. per-gene z-scores); not comparable
     /// across files.
     Scaled = 4,
+    /// Nonnegative untransformed abundance estimates, including fractional values.
+    EstimatedCounts = 5,
 }
 
 impl ExprTransformKind {
@@ -91,6 +95,7 @@ impl ExprTransformKind {
             2 => Some(Self::SizeFactorNormalized),
             3 => Some(Self::LogNormalized),
             4 => Some(Self::Scaled),
+            5 => Some(Self::EstimatedCounts),
             _ => None,
         }
     }
@@ -150,7 +155,8 @@ impl ExprTransform {
         log_base: LogBase::None,
     };
 
-    /// Untransformed counts.
+    /// Untransformed counts. Use the integer format in [`counts`]
+    /// when aggregating counts that may exceed the exact integer range of `f32`.
     pub const RAW_COUNTS: Self = Self {
         kind: ExprTransformKind::RawCounts,
         scale_factor: 0.0,
@@ -158,7 +164,9 @@ impl ExprTransform {
         log_base: LogBase::None,
     };
 
-    /// `ln(1 + 1e4 * count / column_sum)`, the Seurat/scanpy default.
+    /// Natural log of one plus counts scaled to 10,000 per column.
+    /// This is Seurat's default LogNormalize. For Scanpy, select
+    /// `target_sum=1e4` explicitly before applying `log1p`.
     pub const LOG1P_CP10K: Self = Self {
         kind: ExprTransformKind::LogNormalized,
         scale_factor: 1e4,
@@ -172,6 +180,12 @@ impl ExprTransform {
         scale_factor: 1e6,
         pseudocount: 1.0,
         log_base: LogBase::Natural,
+    };
+
+    /// Nonnegative untransformed count estimates, including fractional values.
+    pub const ESTIMATED_COUNTS: Self = Self {
+        kind: ExprTransformKind::EstimatedCounts,
+        ..Self::UNKNOWN
     };
 
     /// Internal consistency of the descriptor.
@@ -189,6 +203,7 @@ impl ExprTransform {
         match self.kind {
             ExprTransformKind::Unknown
             | ExprTransformKind::RawCounts
+            | ExprTransformKind::EstimatedCounts
             | ExprTransformKind::Scaled => {
                 if self.scale_factor != 0.0 || !no_log {
                     return Err(format!(
@@ -412,11 +427,12 @@ struct Layout {
 fn canonical_layout(
     path: &Path,
     values_len: usize,
+    value_width: usize,
     gene_names_bytes: Option<usize>,
     sample_names_bytes: Option<usize>,
 ) -> Result<Layout, ExprBinError> {
     let overflow = || format_error(path, "section layout overflows usize");
-    let values_bytes = values_len.checked_mul(4).ok_or_else(overflow)?;
+    let values_bytes = values_len.checked_mul(value_width).ok_or_else(overflow)?;
     let mut end = HEADER_LEN_V2
         .checked_add(values_bytes)
         .ok_or_else(overflow)?;
@@ -447,6 +463,65 @@ pub fn write_expr_bin_with_metadata(
     path: &Path,
     input: &ExprBinWriteInput<'_>,
 ) -> Result<(), ExprBinError> {
+    validate_values(path, input.values, input.transform.kind)?;
+    write_dense(
+        path,
+        DenseInput {
+            genes: input.genes,
+            samples: input.samples,
+            values: DenseValues::Float(input.values),
+            mode: input.mode,
+            transform: input.transform,
+            gene_names: input.gene_names,
+            sample_names: input.sample_names,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum DenseValues<'a> {
+    Float(&'a [f32]),
+    Counts(&'a [u64]),
+}
+
+impl<'a> DenseValues<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Float(values) => values.len(),
+            Self::Counts(values) => values.len(),
+        }
+    }
+
+    fn version(self) -> u32 {
+        match self {
+            Self::Float(_) => VERSION,
+            Self::Counts(_) => counts::VERSION,
+        }
+    }
+
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Self::Float(values) => le_bytes(values),
+            Self::Counts(values) => le_bytes(values),
+        }
+    }
+}
+
+struct DenseInput<'a> {
+    genes: usize,
+    samples: usize,
+    values: DenseValues<'a>,
+    mode: ExprCacheMode,
+    transform: ExprTransform,
+    gene_names: Option<&'a [String]>,
+    sample_names: Option<&'a [String]>,
+}
+
+fn value_width(version: u32) -> usize {
+    if version == counts::VERSION { 8 } else { 4 }
+}
+
+fn write_dense(path: &Path, input: DenseInput<'_>) -> Result<(), ExprBinError> {
     let expected_values_len =
         input
             .genes
@@ -471,7 +546,6 @@ pub fn write_expr_bin_with_metadata(
         .transform
         .validate()
         .map_err(|m| format_error(path, m))?;
-    validate_finite(path, input.values)?;
 
     let gene_names = match input.gene_names {
         Some(names) => {
@@ -495,6 +569,7 @@ pub fn write_expr_bin_with_metadata(
     let layout = canonical_layout(
         path,
         input.values.len(),
+        value_width(input.values.version()),
         gene_names.as_ref().map(Vec::len),
         sample_names.as_ref().map(Vec::len),
     )?;
@@ -505,7 +580,7 @@ pub fn write_expr_bin_with_metadata(
             write_file(
                 tmp,
                 path,
-                input,
+                &input,
                 genes,
                 samples,
                 gene_names.as_deref(),
@@ -524,7 +599,7 @@ pub fn write_expr_bin_with_metadata(
 fn write_file(
     file: File,
     path: &Path,
-    input: &ExprBinWriteInput<'_>,
+    input: &DenseInput<'_>,
     genes: u32,
     samples: u32,
     gene_names: Option<&[u8]>,
@@ -539,7 +614,7 @@ fn write_file(
     let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
     let mut hasher = Crc64Ecma::new();
 
-    let mut sections: Vec<(usize, &[u8])> = vec![(HEADER_LEN_V2, le_bytes(input.values))];
+    let mut sections: Vec<(usize, &[u8])> = vec![(HEADER_LEN_V2, input.values.bytes())];
     if let Some(table) = gene_names {
         sections.push((layout.gene_names_offset, table));
     }
@@ -559,7 +634,7 @@ fn write_file(
 
     let mut header = [0u8; HEADER_LEN_V2];
     header[..8].copy_from_slice(MAGIC);
-    write_u32(&mut header, 8, VERSION);
+    write_u32(&mut header, 8, input.values.version());
     write_u32(&mut header, 12, genes);
     write_u32(&mut header, 16, samples);
     write_u32(&mut header, 20, input.mode.to_flags());
@@ -585,6 +660,18 @@ fn write_file(
 
 /// Map and fully validate an `expr.bin` file (version 1 or 2).
 pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
+    let mmap = map_dense_file(path)?;
+    match read_u32(&mmap, 8) {
+        1 => open_v1(path, mmap),
+        VERSION => open_v2(path, mmap),
+        version => Err(ExprBinError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            version,
+        }),
+    }
+}
+
+fn map_dense_file(path: &Path) -> Result<Mmap, ExprBinError> {
     let io = |source| ExprBinError::Io {
         path: path.to_path_buf(),
         source,
@@ -609,15 +696,7 @@ pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
             path: path.to_path_buf(),
         });
     }
-    let version = read_u32(&mmap, 8);
-    match version {
-        1 => open_v1(path, mmap),
-        2 => open_v2(path, mmap),
-        other => Err(ExprBinError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            version: other,
-        }),
-    }
+    Ok(mmap)
 }
 
 /// Legacy layout: 24-byte header followed directly by the values; no
@@ -666,6 +745,10 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
 }
 
 fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
+    open_modern(path, mmap, VERSION)
+}
+
+fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, ExprBinError> {
     if mmap.len() < HEADER_LEN_V2 {
         return Err(ExprBinError::Truncated {
             path: path.to_path_buf(),
@@ -701,6 +784,12 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
         pseudocount: read_f32(header, 36),
     };
     transform.validate().map_err(|m| format_error(path, m))?;
+    if version == counts::VERSION && transform != ExprTransform::RAW_COUNTS {
+        return Err(format_error(
+            path,
+            "integer expression files require raw counts",
+        ));
+    }
 
     let field = |offset: usize, what: &str| -> Result<usize, ExprBinError> {
         to_usize(read_u64(header, offset), what).map_err(|m| format_error(path, m))
@@ -719,6 +808,7 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
     let layout = canonical_layout(
         path,
         values_len,
+        value_width(version),
         (gene_names_bytes != 0).then_some(gene_names_bytes),
         (sample_names_bytes != 0).then_some(sample_names_bytes),
     )?;
@@ -760,9 +850,11 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
 
     let values_range = check_range(&mmap, HEADER_LEN_V2, values_bytes, "values")
         .map_err(|m| format_error(path, m))?;
-    // SAFETY: in bounds, 4-byte aligned (128), length is a multiple of 4.
-    let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
-    validate_finite(path, values)?;
+    if version == VERSION {
+        // SAFETY: in bounds, aligned at offset 128, sized in whole floats.
+        let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
+        validate_values(path, values, transform.kind)?;
+    }
 
     let table = |offset: usize, bytes: usize, count: usize, name: &str| {
         if bytes == 0 {
@@ -787,7 +879,7 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
 
     Ok(ExprBinMmap {
         mmap,
-        version: 2,
+        version,
         genes,
         samples,
         mode,
@@ -797,6 +889,32 @@ fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
         sample_names_table,
         data_crc64: Some(expected_data_crc),
     })
+}
+
+fn validate_values(
+    path: &Path,
+    values: &[f32],
+    kind: ExprTransformKind,
+) -> Result<(), ExprBinError> {
+    const MAX_EXACT_COUNT: f32 = 16_777_216.0;
+    let (valid, message) = match kind {
+        ExprTransformKind::RawCounts => (
+            values
+                .iter()
+                .all(|v| (0.0..=MAX_EXACT_COUNT).contains(v) && v.fract() == 0.0),
+            "raw counts must be finite nonnegative integers up to 2^24; use the u64 count format for larger counts",
+        ),
+        ExprTransformKind::EstimatedCounts | ExprTransformKind::SizeFactorNormalized => (
+            values.iter().all(|v| v.is_finite() && *v >= 0.0),
+            "count estimates and size-factor normalized values must be finite and nonnegative",
+        ),
+        _ => return validate_finite(path, values),
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(format_error(path, message))
+    }
 }
 
 /// Expression values must be finite: NaN or infinities would silently
