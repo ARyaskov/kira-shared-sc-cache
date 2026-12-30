@@ -27,3 +27,4 @@ pub use organelle_bin::{
     read_shared_cache_header, read_shared_cache_owned, validate_dimensions, write_shared_cache,
 };
 pub use string_table::StringTableView;
+pub mod modality;
