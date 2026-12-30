@@ -86,12 +86,11 @@ fn build_blocks<'a>(
     }
     for layer in layers {
         crate::blocks::validate_layer_name(layer.name).map_err(|m| format_error(path, &m))?;
+        crate::layers::validate_values(layer.name, layer.values)
+            .map_err(|e| format_error(path, &e.to_string()))?;
         let (flags, payload): (u32, &'a [u8]) = match layer.values {
             LayerInput::U32(v) => (LayerDtype::U32 as u32, le_bytes(v)),
-            LayerInput::F32(v) => {
-                validate_finite(path, v, layer.name)?;
-                (LayerDtype::F32 as u32, le_bytes(v))
-            }
+            LayerInput::F32(v) => (LayerDtype::F32 as u32, le_bytes(v)),
         };
         if payload.len() != nnz * 4 {
             return Err(format_error(
@@ -119,6 +118,16 @@ pub fn write_shared_cache(
     path: &Path,
     input: &SharedCacheWriteInput<'_>,
 ) -> Result<(), SharedCacheError> {
+    write_shared_cache_with_profile(path, input, crate::layers::VelocityPolicy::ValidateTypes)
+}
+
+/// Require an optional velocity partition in addition to the standard
+/// type and range checks before replacing the destination.
+pub fn write_shared_cache_with_profile(
+    path: &Path,
+    input: &SharedCacheWriteInput<'_>,
+    policy: crate::layers::VelocityPolicy,
+) -> Result<(), SharedCacheError> {
     let n_genes = input.genes.len();
     let n_cells = input.barcodes.len();
     if input.col_ptr.len() != n_cells + 1 {
@@ -143,6 +152,26 @@ pub fn write_shared_cache(
     let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
 
     let blocks = build_blocks(path, input, &stats)?;
+    if policy == crate::layers::VelocityPolicy::RequireRawCountPartition {
+        let mut partition = [&[][..]; 3];
+        for (i, name) in crate::layers::VELOCITY_LAYERS.iter().enumerate() {
+            let Some(LayerInput::U32(v)) = input
+                .layers
+                .iter()
+                .find(|layer| layer.name == *name)
+                .map(|l| l.values)
+            else {
+                return Err(format_error(
+                    path,
+                    &format!("missing velocity layer {name}"),
+                ));
+            };
+            partition[i] = v;
+        }
+        crate::layers::validate_partition(input.values_u32, partition)
+            .map_err(|e| format_error(path, &e.to_string()))?;
+    }
+
     let block_sizes: Vec<usize> = blocks.iter().map(|b| b.payload.len()).collect();
     let layout = canonical_layout(
         path,

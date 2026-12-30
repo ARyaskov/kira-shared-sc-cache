@@ -25,6 +25,7 @@ pub use organelle_bin::{
     AccessPattern, SharedCacheError, SharedCacheHeader, SharedCacheMmap, SharedCacheOpenOptions,
     SharedCacheOwned, SharedCacheWriteInput, mmap_shared_cache, mmap_shared_cache_with,
     read_shared_cache_header, read_shared_cache_owned, validate_dimensions, write_shared_cache,
+    write_shared_cache_with_profile,
 };
 pub use string_table::StringTableView;
 pub mod layers;

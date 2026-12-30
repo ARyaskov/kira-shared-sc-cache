@@ -14,7 +14,7 @@
 
 use crate::{Layer, LayerInput, LayerValues, SharedCacheMmap};
 
-const VELOCITY_LAYERS: [&str; 3] = ["spliced", "unspliced", "ambiguous"];
+pub(crate) const VELOCITY_LAYERS: [&str; 3] = ["spliced", "unspliced", "ambiguous"];
 
 /// Select whether RNA velocity layers must partition the raw counts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -32,6 +32,9 @@ pub enum VelocityPolicy {
 /// Invalid scientific layer data or a failed conversion to shared CSC support.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LayerError {
+    /// Label alignment needs verified unique keys on both axes.
+    #[error("missing, repeated or mismatched {0} identifiers")]
+    InvalidAxis(&'static str),
     /// The reserved name requires a different element type.
     #[error("layer {name:?} requires {expected} values")]
     Dtype {
@@ -41,7 +44,7 @@ pub enum LayerError {
         expected: &'static str,
     },
     /// A floating-point value is invalid for the layer.
-    #[error("layer {name:?} has an invalid value at position {position}")]
+    #[error("layer {name:?} has a non-finite or out-of-domain value at position {position}")]
     InvalidValue {
         /// Affected layer name.
         name: String,
@@ -119,29 +122,43 @@ pub fn validate_layer_profile(
     }
 
     if policy == VelocityPolicy::RequireRawCountPartition {
-        let [spliced, unspliced, ambiguous] = partition;
-        for (position, (((&expected, &s), &u), &a)) in cache
-            .values_u32()
-            .iter()
-            .zip(spliced)
-            .zip(unspliced)
-            .zip(ambiguous)
-            .enumerate()
-        {
-            let actual = u64::from(s) + u64::from(u) + u64::from(a);
-            if actual != u64::from(expected) {
-                return Err(LayerError::VelocityMismatch {
-                    position,
-                    expected,
-                    actual,
-                });
-            }
+        validate_partition(cache.values_u32(), partition)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_partition(
+    raw: &[u32],
+    [spliced, unspliced, ambiguous]: [&[u32]; 3],
+) -> Result<(), LayerError> {
+    if [spliced, unspliced, ambiguous]
+        .iter()
+        .any(|v| v.len() != raw.len())
+    {
+        return Err(LayerError::InvalidCsc(
+            "velocity layer length differs from raw counts",
+        ));
+    }
+    for (position, (((&expected, &s), &u), &a)) in raw
+        .iter()
+        .zip(spliced)
+        .zip(unspliced)
+        .zip(ambiguous)
+        .enumerate()
+    {
+        let actual = u64::from(s) + u64::from(u) + u64::from(a);
+        if actual != u64::from(expected) {
+            return Err(LayerError::VelocityMismatch {
+                position,
+                expected,
+                actual,
+            });
         }
     }
     Ok(())
 }
 
-fn validate_values(name: &str, values: LayerInput<'_>) -> Result<(), LayerError> {
+pub(crate) fn validate_values(name: &str, values: LayerInput<'_>) -> Result<(), LayerError> {
     let dtype_error = |expected| LayerError::Dtype {
         name: name.into(),
         expected,
@@ -235,6 +252,73 @@ impl<'a> CscLayer<'a> {
         self.values
     }
 
+    /// Align a labelled layer even if feature or barcode order differs.
+    /// Pass stable feature identifiers, never display symbols. The labels must
+    /// form a bijection on each axis. Rows and columns are in source order.
+    pub fn align_by_ids(
+        &self,
+        base: &SharedCacheMmap,
+        feature_ids: &[String],
+        barcodes: &[String],
+    ) -> Result<AlignedLayer<'a>, LayerError> {
+        if !base.validation_status().content_verified {
+            return Err(LayerError::InvalidCsc(
+                "label alignment requires a validated matrix",
+            ));
+        }
+        let shape = (base.n_genes(), base.n_cells());
+        if self.shape != shape {
+            return Err(LayerError::ShapeMismatch {
+                layer: self.shape,
+                main: shape,
+            });
+        }
+        let ids = base
+            .feature_ids()
+            .ok_or(LayerError::InvalidAxis("feature"))?;
+        let rows = permutation(ids, feature_ids, "feature")?;
+        let cols = permutation(base.barcodes(), barcodes, "cell")?;
+        let values = match self.values {
+            LayerInput::U32(v) => AlignedValues::U32(self.remap(base, v, &rows, &cols)?),
+            LayerInput::F32(v) => AlignedValues::F32(self.remap(base, v, &rows, &cols)?),
+        };
+        Ok(AlignedLayer {
+            name: self.name,
+            values,
+        })
+    }
+
+    fn remap<T: Copy + Default + PartialEq>(
+        &self,
+        base: &SharedCacheMmap,
+        values: &[T],
+        rows: &[usize],
+        cols: &[usize],
+    ) -> Result<Vec<T>, LayerError> {
+        let mut output = vec![T::default(); base.nnz()];
+        let ptr = base.col_ptr();
+        for (src, &column) in self.col_ptr.windows(2).zip(cols) {
+            let start = ptr[column] as usize;
+            let target = &base.row_idx()[start..ptr[column + 1] as usize];
+            let range = src[0] as usize..src[1] as usize;
+            for (&idx, &value) in self.row_idx[range.clone()].iter().zip(&values[range]) {
+                if value == T::default() {
+                    continue;
+                }
+                let row = rows[idx as usize] as u32;
+                let slot = target
+                    .binary_search(&row)
+                    .map_err(|_| LayerError::OutsideSupport {
+                        name: self.name.to_string(),
+                        row,
+                        column,
+                    })?;
+                output[start + slot] = value;
+            }
+        }
+        Ok(output)
+    }
+
     /// Expand this layer onto the base matrix's support, inserting zeros as needed.
     ///
     /// If a nonzero lies outside the base support, the error reports its
@@ -323,6 +407,26 @@ impl AlignedLayer<'_> {
             values,
         }
     }
+}
+
+fn permutation(
+    target: crate::StringTableView<'_>,
+    source: &[String],
+    axis: &'static str,
+) -> Result<Vec<usize>, LayerError> {
+    if source.len() != target.len() {
+        return Err(LayerError::InvalidAxis(axis));
+    }
+    let mut positions: std::collections::HashMap<_, _> =
+        target.iter().enumerate().map(|(i, k)| (k, i)).collect();
+    source
+        .iter()
+        .map(|k| {
+            positions
+                .remove(k.as_str())
+                .ok_or(LayerError::InvalidAxis(axis))
+        })
+        .collect()
 }
 
 fn validate_csc(

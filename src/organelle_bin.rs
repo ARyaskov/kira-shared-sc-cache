@@ -8,7 +8,7 @@ mod writer;
 use layout::{SectionLayout, canonical_layout, parse_header};
 pub use reader::{mmap_shared_cache, mmap_shared_cache_with};
 use statistics::{CscStats, scan_csc};
-pub use writer::write_shared_cache;
+pub use writer::{write_shared_cache, write_shared_cache_with_profile};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -434,18 +434,6 @@ impl SharedCacheOpenOptions {
         verify_checksum: false,
         validate_content: false,
     };
-}
-
-/// Real-valued layers must not carry NaN or infinities: they would poison
-/// every downstream sum silently.
-fn validate_finite(path: &Path, values: &[f32], layer: &str) -> Result<(), SharedCacheError> {
-    if values.iter().any(|v| !v.is_finite()) {
-        return Err(format_error(
-            path,
-            &format!("layer {layer:?} contains non-finite values"),
-        ));
-    }
-    Ok(())
 }
 
 /// View a numeric block payload; its length must be a whole number of `T`.

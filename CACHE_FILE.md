@@ -236,7 +236,10 @@ Well-known names:
 
 Only require `spliced + unspliced + ambiguous == values_u32` when the
 producer defines a partition of the same raw matrix. Use
-`layers::validate_layer_profile` for this opt-in check. Independent CSC
+`write_shared_cache_with_profile` or `layers::validate_layer_profile` for this
+opt-in check. Standard writes and strict reads enforce reserved layer types
+and require nonnegative ambient-corrected values. For external matrices,
+`CscLayer::align_by_ids` verifies and reorders both labelled axes. Independent CSC
 layers can be aligned with `CscLayer::align_to` after matching both axes.
 A nonzero outside the base support is unrepresentable in KORG v1 and must not
 be silently discarded. Named layers require 1 to 32 UTF-8 bytes without NUL.

@@ -395,10 +395,16 @@ fn decode_blocks(
                         &format!("layer {:?} must hold nnz values", entry.name),
                     ));
                 }
-                if dtype == LayerDtype::F32 && stats.is_some() {
-                    // SAFETY: see CellLibsize.
-                    let values = unsafe { section_slice::<f32>(mmap, r) };
-                    validate_finite(path, values, &entry.name)?;
+                if stats.is_some() {
+                    // SAFETY: the canonical layout and exact typed length were checked above.
+                    let values = unsafe {
+                        match dtype {
+                            LayerDtype::U32 => LayerInput::U32(section_slice(mmap, r)),
+                            LayerDtype::F32 => LayerInput::F32(section_slice(mmap, r)),
+                        }
+                    };
+                    crate::layers::validate_values(&entry.name, values)
+                        .map_err(|e| format_error(path, &e.to_string()))?;
                 }
                 out.layers.push((
                     LayerMeta {

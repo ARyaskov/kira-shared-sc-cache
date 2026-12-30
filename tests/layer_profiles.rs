@@ -61,30 +61,109 @@ fn matching_velocity_partition_and_corrected_values_pass() {
 
 #[test]
 fn profile_checks_reserved_types_and_ambient_range() {
-    for (name, values, expected) in [
-        ("spliced", LayerInput::F32(&[0.0, 3.0, 2.0, 1.0]), "u32"),
-        ("ambient_corrected", LayerInput::U32(&[0, 3, 2, 1]), "f32"),
+    use kira_shared_sc_cache::{crc64_ecma, write_shared_cache_with_profile};
+    let path = TempPath::file("layers", "strict");
+    let input = SharedCacheWriteInput {
+        genes: &["X".into()],
+        barcodes: &["C".into()],
+        col_ptr: &[0, 1],
+        row_idx: &[0],
+        values_u32: &[3],
+        layers: &[Layer {
+            name: "ambient_corrected",
+            values: LayerInput::F32(&[0.125]),
+        }],
+        ..Default::default()
+    };
+    write_shared_cache(&path, &input).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for (name, values) in [
+        ("spliced", LayerInput::F32(&[1.0])),
+        ("ambient_corrected", LayerInput::U32(&[1])),
+        ("ambient_corrected", LayerInput::F32(&[-0.125])),
     ] {
-        let (_path, matrix) = open_matrix(&[Layer { name, values }]);
-        assert_eq!(
-            validate_layer_profile(&matrix, VelocityPolicy::ValidateTypes),
-            Err(LayerError::Dtype {
-                name: name.into(),
-                expected
-            })
-        );
+        let invalid = SharedCacheWriteInput {
+            layers: &[Layer { name, values }],
+            ..input
+        };
+        assert!(write_shared_cache(&path, &invalid).is_err());
     }
-    let (_path, matrix) = open_matrix(&[Layer {
-        name: "ambient_corrected",
-        values: LayerInput::F32(&[0.0, 0.5, -0.125, 2.375]),
-    }]);
-    assert_eq!(
-        validate_layer_profile(&matrix, VelocityPolicy::ValidateTypes),
-        Err(LayerError::InvalidValue {
-            name: "ambient_corrected".into(),
-            position: 2,
-        })
+    let policy = VelocityPolicy::RequireRawCountPartition;
+    assert!(write_shared_cache_with_profile(&path, &input, policy).is_err());
+    let partition = SharedCacheWriteInput {
+        layers: &["spliced", "unspliced", "ambiguous"].map(|name| Layer {
+            name,
+            values: LayerInput::U32(&[1]),
+        }),
+        ..input
+    };
+    let bad = SharedCacheWriteInput {
+        values_u32: &[4],
+        ..partition
+    };
+    assert!(write_shared_cache_with_profile(&path, &bad, policy).is_err());
+    assert_eq!(original, std::fs::read(&path).unwrap());
+    write_shared_cache_with_profile(&path, &partition, policy).unwrap();
+    validate_layer_profile(&mmap_shared_cache(&path).unwrap(), policy).unwrap();
+    let mut data = original;
+    let last = data.len() - 4;
+    data[last..].copy_from_slice(&(-0.125f32).to_le_bytes());
+    let crc = crc64_ecma(&data[256..]);
+    data[128..136].copy_from_slice(&crc.to_le_bytes());
+    data[120..128].fill(0);
+    let crc = crc64_ecma(&data[..256]);
+    data[120..128].copy_from_slice(&crc.to_le_bytes());
+    std::fs::write(&path, data).unwrap();
+    assert!(
+        mmap_shared_cache(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("ambient_corrected")
     );
+}
+
+#[test]
+fn align_by_id_reorders_both_axes_and_rejects_ambiguous_inputs() {
+    let path = TempPath::file("layer", "labelled");
+    let ids = ["X1".into(), "X2".into()];
+    let cells = ["A".into(), "B".into()];
+    let input = SharedCacheWriteInput {
+        genes: &["X".into(), "X".into()],
+        barcodes: &cells,
+        feature_ids: Some(&ids),
+        col_ptr: &[0, 2, 4],
+        row_idx: &[0, 1, 0, 1],
+        values_u32: &[1, 2, 3, 4],
+        ..Default::default()
+    };
+    write_shared_cache(&path, &input).unwrap();
+    let m = mmap_shared_cache(&path).unwrap();
+    let layer = CscLayer::new(
+        "spliced",
+        (2, 2),
+        &[0, 2, 4],
+        &[0, 1, 0, 1],
+        LayerInput::U32(&[41, 31, 21, 11]),
+    )
+    .unwrap();
+    let rev_ids = ["X2".into(), "X1".into()];
+    let rev_cells = ["B".into(), "A".into()];
+    let aligned = layer.align_by_ids(&m, &rev_ids, &rev_cells).unwrap();
+    assert!(matches!(
+        aligned.as_layer().values,
+        LayerInput::U32([11, 21, 31, 41])
+    ));
+    assert!(
+        layer
+            .align_by_ids(&m, &ids, &["B".into(), "B".into()])
+            .is_err()
+    );
+    assert!(
+        layer
+            .align_by_ids(&m, &["X2".into(), "X3".into()], &cells)
+            .is_err()
+    );
+    assert!(layer.align_by_ids(&m, &[], &cells).is_err());
 }
 
 #[test]
