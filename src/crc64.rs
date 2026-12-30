@@ -10,7 +10,7 @@ static CRC_TABLES: std::sync::OnceLock<Box<[[u64; 256]; 8]>> = std::sync::OnceLo
 fn crc_tables() -> &'static [[u64; 256]; 8] {
     CRC_TABLES.get_or_init(|| {
         let mut tables = Box::new([[0u64; 256]; 8]);
-        for byte in 0..256usize {
+        for (byte, entry) in tables[0].iter_mut().enumerate() {
             let mut crc = (byte as u64) << 56;
             for _ in 0..8 {
                 if crc & 0x8000_0000_0000_0000 != 0 {
@@ -19,7 +19,7 @@ fn crc_tables() -> &'static [[u64; 256]; 8] {
                     crc <<= 1;
                 }
             }
-            tables[0][byte] = crc;
+            *entry = crc;
         }
         // tables[k][b] is the contribution of byte b when k more bytes follow.
         for k in 1..8 {
@@ -86,6 +86,43 @@ pub fn crc64_ecma(bytes: &[u8]) -> u64 {
     let mut hasher = Crc64Ecma::new();
     hasher.update(bytes);
     hasher.finalize()
+}
+
+/// Overlap the independent checksum and content scans on large mappings.
+/// Return checksum failure first, as in the sequential path.
+pub(crate) fn checked_payload<T, E>(
+    bytes: &[u8],
+    expected: Option<u64>,
+    parallel: bool,
+    mismatch: impl FnOnce() -> E,
+    validate: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let Some(expected) = expected else {
+        return validate();
+    };
+    let checksum = || crc64_ecma(bytes) == expected;
+    if !parallel
+        || bytes.len() < 8 * 1024 * 1024
+        || std::thread::available_parallelism().map_or(true, |n| n.get() < 2)
+    {
+        if !checksum() {
+            return Err(mismatch());
+        }
+        return validate();
+    }
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("cache-crc".into())
+            .spawn_scoped(scope, checksum);
+        let result = validate();
+        let ok = match worker {
+            Ok(worker) => worker
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            Err(_) => checksum(),
+        };
+        if ok { result } else { Err(mismatch()) }
+    })
 }
 
 #[cfg(test)]

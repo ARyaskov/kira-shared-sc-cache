@@ -228,7 +228,7 @@ Use `read_shared_cache_owned` when you need owned vectors detached from mmap lif
 
 `mmap_shared_cache` verifies everything: header CRC, canonical layout,
 payload CRC, CSC invariants, barcode uniqueness, statistics blocks and
-layers. That is one linear pass over the file. When a tool has just written
+layers. Large files can overlap checksum verification with content validation on a second thread. When a tool has just written
 the cache, or validated it earlier in the same run, it can skip the semantic
 checks; structural bounds checks that keep the zero-copy views memory-safe
 always run.
@@ -288,6 +288,10 @@ fn write_expr(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
 
 `write_expr_bin` and `write_expr_bin_with_mode` are kept for callers without
 metadata; they record the transform as unknown.
+
+The dense reader also supports `expr_bin::mmap_expr_bin_with` with
+`ExprOpenMode::Trusted` for previously verified immutable files. Strict
+validation remains the default. Check `validation_status()` on the mapping.
 
 ### Read
 

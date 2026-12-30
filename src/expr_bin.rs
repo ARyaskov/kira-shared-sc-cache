@@ -310,6 +310,7 @@ pub struct ExprBinWriteInput<'a> {
 /// Memory-mapped, validated view of an `expr.bin` file.
 #[derive(Debug)]
 pub struct ExprBinMmap {
+    validation: crate::organelle_bin::ValidationStatus,
     mmap: Mmap,
     version: u32,
     genes: usize,
@@ -324,6 +325,10 @@ pub struct ExprBinMmap {
 }
 
 impl ExprBinMmap {
+    /// Checks completed by this mapping.
+    pub fn validation_status(&self) -> crate::organelle_bin::ValidationStatus {
+        self.validation
+    }
     /// Stable identifiers, independent of possibly repeated display names.
     pub fn feature_ids(&self) -> Option<StringTableView<'_>> {
         self.feature_ids_table
@@ -370,7 +375,7 @@ impl ExprBinMmap {
             .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
-    /// Payload checksum verified on open; `None` for legacy version 1 files.
+    /// Recorded payload checksum. Consult `validation_status()` for verification; `None` for legacy version 1 files.
     pub fn data_crc64(&self) -> Option<u64> {
         self.data_crc64
     }
@@ -707,10 +712,23 @@ fn write_file(
 
 /// Map and fully validate an `expr.bin` file (version 1 or 2).
 pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
+    mmap_expr_bin_with(path, ExprOpenMode::Strict)
+}
+/// Policy for modern expression files. Legacy files always receive full validation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExprOpenMode {
+    /// Verify all values, identities and the payload checksum.
+    #[default]
+    Strict,
+    /// Check structure and header only. Use only with immutable, previously verified input.
+    Trusted,
+}
+/// Map with an explicit validation policy. Keep the underlying file immutable.
+pub fn mmap_expr_bin_with(path: &Path, policy: ExprOpenMode) -> Result<ExprBinMmap, ExprBinError> {
     let mmap = map_dense_file(path)?;
     match read_u32(&mmap, 8) {
         1 => open_v1(path, mmap),
-        VERSION => open_v2(path, mmap),
+        VERSION => open_modern(path, mmap, VERSION, policy),
         version => Err(ExprBinError::UnsupportedVersion {
             path: path.to_path_buf(),
             version,
@@ -780,6 +798,10 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
     Ok(ExprBinMmap {
         mmap,
         version: 1,
+        validation: crate::organelle_bin::ValidationStatus {
+            checksum_verified: false,
+            content_verified: true,
+        },
         genes,
         samples,
         mode,
@@ -792,11 +814,12 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
     })
 }
 
-fn open_v2(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
-    open_modern(path, mmap, VERSION)
-}
-
-fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, ExprBinError> {
+fn open_modern(
+    path: &Path,
+    mmap: Mmap,
+    version: u32,
+    policy: ExprOpenMode,
+) -> Result<ExprBinMmap, ExprBinError> {
     if mmap.len() < HEADER_LEN_V2 {
         return Err(ExprBinError::Truncated {
             path: path.to_path_buf(),
@@ -899,18 +922,23 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
     }
 
     let expected_data_crc = read_u64(header, 96);
-    if crc64_ecma(&mmap[HEADER_LEN_V2..]) != expected_data_crc {
-        return Err(format_error(path, "data_crc64 mismatch"));
-    }
-
+    let strict = policy == ExprOpenMode::Strict;
     let values_range = check_range(&mmap, HEADER_LEN_V2, values_bytes, "values")
         .map_err(|m| format_error(path, m))?;
-    if version == VERSION {
-        // SAFETY: in bounds, aligned at offset 128, sized in whole floats.
-        let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
-        validate_values(path, values, transform.kind)?;
-    }
-
+    crate::crc64::checked_payload(
+        &mmap[HEADER_LEN_V2..],
+        strict.then_some(expected_data_crc),
+        version == VERSION,
+        || format_error(path, "data_crc64 mismatch"),
+        || {
+            if strict && version == VERSION {
+                // SAFETY: aligned offset and exact float byte count checked above.
+                let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
+                validate_values(path, values, transform.kind)?;
+            }
+            Ok(())
+        },
+    )?;
     let table = |offset: usize, bytes: usize, count: usize, name: &str| {
         if bytes == 0 {
             return Ok(None);
@@ -921,7 +949,7 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
         Ok(Some(r))
     };
     let feature_ids_table = table(ids_offset, ids_bytes, genes, "feature_ids")?;
-    if let Some(r) = &feature_ids_table {
+    if strict && let Some(r) = &feature_ids_table {
         validate_unique(
             path,
             StringTableView::from_validated(&mmap[r.clone()]).iter(),
@@ -934,7 +962,7 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
         samples,
         "sample_names",
     )?;
-    if let Some(r) = &sample_names_table {
+    if strict && let Some(r) = &sample_names_table {
         let names = StringTableView::from_validated(&mmap[r.clone()]);
         validate_unique(path, names.iter())?;
     }
@@ -951,6 +979,10 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
         feature_ids_table,
         sample_names_table,
         data_crc64: Some(expected_data_crc),
+        validation: crate::organelle_bin::ValidationStatus {
+            checksum_verified: strict,
+            content_verified: strict,
+        },
     })
 }
 

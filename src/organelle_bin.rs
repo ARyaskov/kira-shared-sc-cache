@@ -171,8 +171,7 @@ impl SharedCacheMmap {
             .map(|r| unsafe { section_slice::<u64>(&self.mmap, r) })
     }
 
-    /// Number of cells expressing each gene, verified on open. `None` before
-    /// format 1.2.
+    /// Number of cells expressing each gene, if recorded. Check `validation_status()`.
     pub fn gene_n_cells(&self) -> Option<&[u32]> {
         // SAFETY: see `cell_libsize`.
         self.gene_n_cells_range
@@ -200,8 +199,7 @@ impl SharedCacheMmap {
         })
     }
 
-    /// CRC-64/ECMA-182 of the payload (`header_size..file_bytes`), verified
-    /// on open. `None` for legacy format 1.0 files, which carry no payload
+    /// Recorded payload CRC. Check `validation_status()` for verification. `None` for legacy format 1.0 files, which carry no payload
     /// checksum.
     pub fn data_crc64(&self) -> Option<u64> {
         self.data_crc64
@@ -449,7 +447,7 @@ pub fn mmap_shared_cache_with(
     let mmap = unsafe { Mmap::map(&file).map_err(io)? };
     #[cfg(unix)]
     if options.verify_checksum || options.validate_content {
-        // Validation streams through the whole file once.
+        // Both validation passes traverse data sequentially.
         let _ = mmap.advise(memmap2::Advice::Sequential);
     }
 
@@ -559,90 +557,102 @@ pub fn mmap_shared_cache_with(
 
     // Format 1.1+ carries a payload checksum; 1.0 files are accepted as
     // legacy without one (validate_header requires data_crc64 == 0 there).
-    let data_crc64 = if read_u16(header, 6) >= 1 {
-        let expected = read_u64(header, 128);
-        if options.verify_checksum && crc64_ecma(&mmap[HEADER_SIZE..]) != expected {
-            return Err(format_error(path, "data_crc64 mismatch"));
-        }
-        Some(expected)
-    } else {
-        None
-    };
+    let data_crc64 = parsed.data_crc64;
+    let (genes_table, barcodes_table, col_ptr_range, row_idx_range, values_u32_range, blocks) =
+        crate::crc64::checked_payload(
+            &mmap[HEADER_SIZE..],
+            data_crc64.filter(|_| options.verify_checksum),
+            options.validate_content,
+            || format_error(path, "data_crc64 mismatch"),
+            || {
+                let genes_table = validate_table(
+                    path,
+                    &mmap,
+                    layout.genes_table_offset,
+                    genes_table_bytes,
+                    Some(n_genes),
+                    "genes",
+                )?;
+                let barcodes_table = validate_table(
+                    path,
+                    &mmap,
+                    layout.barcodes_table_offset,
+                    barcodes_table_bytes,
+                    Some(n_cells),
+                    "barcodes",
+                )?;
+                if options.validate_content {
+                    let barcodes = StringTableView::from_validated(&mmap[barcodes_table.clone()]);
+                    validate_unique(path, barcodes.iter(), "barcodes")?;
+                }
 
-    let genes_table = validate_table(
-        path,
-        &mmap,
-        layout.genes_table_offset,
-        genes_table_bytes,
-        Some(n_genes),
-        "genes",
-    )?;
-    let barcodes_table = validate_table(
-        path,
-        &mmap,
-        layout.barcodes_table_offset,
-        barcodes_table_bytes,
-        Some(n_cells),
-        "barcodes",
-    )?;
-    if options.validate_content {
-        let barcodes = StringTableView::from_validated(&mmap[barcodes_table.clone()]);
-        validate_unique(path, barcodes.iter(), "barcodes")?;
-    }
+                let col_ptr_range = range(
+                    path,
+                    &mmap,
+                    layout.col_ptr_offset,
+                    layout.col_ptr_bytes,
+                    "col_ptr",
+                )?;
+                let row_idx_range = range(
+                    path,
+                    &mmap,
+                    layout.row_idx_offset,
+                    layout.row_idx_bytes,
+                    "row_idx",
+                )?;
+                let values_u32_range = range(
+                    path,
+                    &mmap,
+                    layout.values_u32_offset,
+                    layout.values_u32_bytes,
+                    "values_u32",
+                )?;
 
-    let col_ptr_range = range(
-        path,
-        &mmap,
-        layout.col_ptr_offset,
-        layout.col_ptr_bytes,
-        "col_ptr",
-    )?;
-    let row_idx_range = range(
-        path,
-        &mmap,
-        layout.row_idx_offset,
-        layout.row_idx_bytes,
-        "row_idx",
-    )?;
-    let values_u32_range = range(
-        path,
-        &mmap,
-        layout.values_u32_offset,
-        layout.values_u32_bytes,
-        "values_u32",
-    )?;
+                // SAFETY: ranges are in bounds, 64-byte aligned (canonical layout) and
+                // sized as exact multiples of the element width.
+                let col_ptr = unsafe { section_slice::<u64>(&mmap, &col_ptr_range) };
+                let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
+                let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
+                let stats = if options.validate_content {
+                    let needs_stats = entries.iter().any(|e| {
+                        matches!(
+                            BlockKind::from_u32(e.kind),
+                            Some(
+                                BlockKind::CellLibsize
+                                    | BlockKind::GeneTotals
+                                    | BlockKind::GeneNCells
+                            )
+                        )
+                    });
+                    Some(if needs_stats {
+                        scan_csc::<true>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
+                    } else {
+                        scan_csc::<false>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
+                    })
+                } else {
+                    None
+                };
 
-    // SAFETY: ranges are in bounds, 64-byte aligned (canonical layout) and
-    // sized as exact multiples of the element width.
-    let col_ptr = unsafe { section_slice::<u64>(&mmap, &col_ptr_range) };
-    let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
-    let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
-    let stats = if options.validate_content {
-        let needs_stats = entries.iter().any(|e| {
-            matches!(
-                BlockKind::from_u32(e.kind),
-                Some(BlockKind::CellLibsize | BlockKind::GeneTotals | BlockKind::GeneNCells)
-            )
-        });
-        Some(if needs_stats {
-            scan_csc::<true>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
-        } else {
-            scan_csc::<false>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
-        })
-    } else {
-        None
-    };
+                let blocks = decode_blocks(
+                    path,
+                    &mmap,
+                    &entries,
+                    &layout.blocks,
+                    (n_genes, n_cells),
+                    nnz,
+                    stats.as_ref(),
+                )?;
 
-    let blocks = decode_blocks(
-        path,
-        &mmap,
-        &entries,
-        &layout.blocks,
-        (n_genes, n_cells),
-        nnz,
-        stats.as_ref(),
-    )?;
-
+                Ok((
+                    genes_table,
+                    barcodes_table,
+                    col_ptr_range,
+                    row_idx_range,
+                    values_u32_range,
+                    blocks,
+                ))
+            },
+        )?;
     #[cfg(unix)]
     {
         let advice = match options.access {

@@ -35,6 +35,10 @@ pub struct ExprCountsMmap {
 }
 
 impl ExprCountsMmap {
+    /// Checks completed by the reader.
+    pub fn validation_status(&self) -> crate::organelle_bin::ValidationStatus {
+        self.inner.validation_status()
+    }
     /// Stable row identifiers when present.
     pub fn feature_ids(&self) -> Option<StringTableView<'_>> {
         self.inner.feature_ids()
@@ -111,6 +115,13 @@ pub fn write_expr_counts_with_ids(
 
 /// Map and fully validate an exact integer expression file.
 pub fn mmap_expr_counts(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
+    mmap_expr_counts_with(path, super::ExprOpenMode::Strict)
+}
+/// Open exact counts with the selected validation policy.
+pub fn mmap_expr_counts_with(
+    path: &Path,
+    policy: super::ExprOpenMode,
+) -> Result<ExprCountsMmap, ExprBinError> {
     let mmap = map_dense_file(path)?;
     let version = read_u32(&mmap, 8);
     if version != VERSION {
@@ -120,6 +131,6 @@ pub fn mmap_expr_counts(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
         });
     }
     Ok(ExprCountsMmap {
-        inner: open_modern(path, mmap, version)?,
+        inner: open_modern(path, mmap, version, policy)?,
     })
 }
