@@ -1,6 +1,7 @@
 //! Concurrent snapshot replacement regression tests.
 
 mod common;
+use common::mmap_expr_bin;
 use kira_shared_sc_cache::*;
 use std::sync::Barrier;
 #[test]

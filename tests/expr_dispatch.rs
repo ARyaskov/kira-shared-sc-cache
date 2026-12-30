@@ -1,14 +1,14 @@
 //! Verify automatic dispatch through the same typed reader contract.
 
 mod common;
+use common::{mmap_expr_bin, mmap_expr_counts, mmap_typed_expr, mmap_typed_expr_with};
 
 use common::TempPath;
 use kira_shared_sc_cache::expr_bin::{
     ExprOpenMode, TypedExprMmap,
-    counts::{ExprCountsWriteInput, mmap_expr_counts, write_expr_counts},
-    mmap_typed_expr, mmap_typed_expr_with,
+    counts::{ExprCountsWriteInput, write_expr_counts},
 };
-use kira_shared_sc_cache::{mmap_expr_bin, write_expr_bin};
+use kira_shared_sc_cache::write_expr_bin;
 
 #[test]
 fn automatic_dispatch_keeps_zero_sized_arrays_typed() {

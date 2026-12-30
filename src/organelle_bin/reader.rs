@@ -2,11 +2,20 @@ use super::*;
 
 /// Open with [`SharedCacheOpenOptions::STRICT`].
 ///
-/// The opened file must remain unchanged for the lifetime of the view. See
-/// [`mmap_shared_cache_with`]. Use [`read_shared_cache_snapshot`] if the file
-/// may be modified in place.
-pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
-    mmap_shared_cache_with(path, &SharedCacheOpenOptions::STRICT)
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_shared_cache_snapshot`]. Validation does not enforce immutability.
+///
+/// ```compile_fail,E0133
+/// use kira_shared_sc_cache::mmap_shared_cache;
+/// let _ = mmap_shared_cache(std::path::Path::new("input.bin"));
+/// ```
+pub unsafe fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
+    // SAFETY: The caller guarantees immutability for the entire mapping.
+    unsafe { mmap_shared_cache_with(path, &SharedCacheOpenOptions::STRICT) }
 }
 
 /// Map and validate a cache according to `options`.
@@ -15,13 +24,13 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
 /// bounds and string-table structure. Subject to `options`: payload
 /// checksum, CSC scan, uniqueness, statistics and layer checks.
 ///
-/// The file backing the mapping must remain unchanged until the returned
-/// view and its borrows are dropped. In-place writes and truncation from
-/// any process violate this requirement, even in strict mode. The library's
-/// atomic writer replaces the directory entry without editing the mapped
-/// file. Use [`read_shared_cache_snapshot`] for sources you cannot keep
-/// immutable.
-pub fn mmap_shared_cache_with(
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_shared_cache_snapshot`]. Validation does not enforce immutability.
+pub unsafe fn mmap_shared_cache_with(
     path: &Path,
     options: &SharedCacheOpenOptions,
 ) -> Result<SharedCacheMmap, SharedCacheError> {
@@ -35,8 +44,7 @@ pub fn mmap_shared_cache_with(
         return Err(format_error(path, "file too small"));
     }
 
-    // SAFETY: the mapping is read-only; the file is expected not to be
-    // modified concurrently (writers replace it atomically via rename).
+    // SAFETY: The caller guarantees no in-place changes until the view is dropped.
     let mmap = unsafe { Mmap::map(&file).map_err(io)? };
     #[cfg(unix)]
     if options.verify_checksum || options.validate_content {

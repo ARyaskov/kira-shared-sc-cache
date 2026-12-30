@@ -9,7 +9,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let input = common::Input::new(data);
-    if let Ok(view) = mmap_shared_cache(input.path()) {
+    // SAFETY: Each input owns a unique closed file until the view is dropped.
+    if let Ok(view) = unsafe { mmap_shared_cache(input.path()) } {
         let owned = read_shared_cache_owned(input.path()).expect("validated cache must load");
         assert_eq!(view.genes().len(), view.n_genes());
         assert_eq!(view.barcodes().len(), view.n_cells());

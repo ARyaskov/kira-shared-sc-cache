@@ -2,7 +2,7 @@
 use kira_shared_sc_cache::expr_bin::{
     TypedExprMmap,
     counts::{ExprCountsWriteInput, write_expr_counts},
-    mmap_typed_expr,
+    read_typed_expr_snapshot,
 };
 use kira_shared_sc_cache::*;
 use std::{fs, path::PathBuf};
@@ -30,7 +30,7 @@ fn main() {
         },
     )
     .unwrap();
-    assert_eq!(mmap_shared_cache(&path).unwrap().nnz(), 0);
+    assert_eq!(read_shared_cache_snapshot(&path).unwrap().nnz(), 0);
     let path = sparse.join("one");
     write_shared_cache(
         &path,
@@ -44,13 +44,16 @@ fn main() {
         },
     )
     .unwrap();
-    assert_eq!(mmap_shared_cache(&path).unwrap().values_u32(), &[4]);
+    assert_eq!(
+        read_shared_cache_snapshot(&path).unwrap().values_u32(),
+        &[4]
+    );
     let mut bytes = fs::read(&path).unwrap();
     bytes[136] = 1;
     resign(&mut bytes, 256, 128, 120);
     let bad = sparse.join("reserved");
     fs::write(&bad, bytes).unwrap();
-    assert!(mmap_shared_cache(&bad).is_err());
+    assert!(read_shared_cache_snapshot(&bad).is_err());
 
     for n in 0..=1 {
         let path = dense.join(format!("counts-{n}"));
@@ -64,7 +67,7 @@ fn main() {
             },
         )
         .unwrap();
-        let TypedExprMmap::U64(view) = mmap_typed_expr(&path).unwrap() else {
+        let TypedExprMmap::U64(view) = read_typed_expr_snapshot(&path).unwrap() else {
             panic!("wrong count type")
         };
         assert_eq!(view.values(), &[u64::MAX][..n]);
@@ -81,14 +84,17 @@ fn main() {
             },
         )
         .unwrap();
-        assert!(matches!(mmap_typed_expr(&path), Ok(TypedExprMmap::F32(_))));
+        assert!(matches!(
+            read_typed_expr_snapshot(&path),
+            Ok(TypedExprMmap::F32(_))
+        ));
         if n != 0 {
             let mut bytes = fs::read(&path).unwrap();
             bytes[128..132].copy_from_slice(&(-1.0f32).to_le_bytes());
             resign(&mut bytes, 128, 96, 104);
             let bad = dense.join("negative-log");
             fs::write(&bad, bytes).unwrap();
-            assert!(mmap_typed_expr(&bad).is_err());
+            assert!(read_typed_expr_snapshot(&bad).is_err());
         }
     }
 }

@@ -1,6 +1,7 @@
 //! A valid checksum is insufficient to establish canonical encoding.
 mod common;
 use common::TempPath;
+use common::{mmap_expr_bin, mmap_shared_cache, mmap_shared_cache_with};
 use kira_shared_sc_cache::*;
 use std::fs;
 fn resign(bytes: &mut [u8], header: usize, data_at: usize, hdr_at: usize) {

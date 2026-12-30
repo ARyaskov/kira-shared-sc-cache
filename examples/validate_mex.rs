@@ -102,10 +102,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let cache = output.join("kira-organelle.bin");
     let write = measure(|| write_shared_cache(&cache, &inputs))?;
-    let strict = measure(|| mmap_shared_cache(&cache))?;
-    let trusted = measure(|| mmap_shared_cache_with(&cache, &SharedCacheOpenOptions::TRUSTED))?;
+    // SAFETY: This benchmark requires exclusive access to its output directory.
+    // All writes finish before opening views and only replace files atomically.
+    let strict = measure(|| unsafe { mmap_shared_cache(&cache) })?;
+    let trusted =
+        measure(|| unsafe { mmap_shared_cache_with(&cache, &SharedCacheOpenOptions::TRUSTED) })?;
     let header = measure(|| read_shared_cache_header(&cache))?;
-    let view = mmap_shared_cache(&cache)?;
+    let view = unsafe { mmap_shared_cache(&cache) }?;
     assert_eq!(view.col_ptr(), col_ptr);
     assert_eq!(view.row_idx(), row_idx);
     assert_eq!(view.values_u32(), counts);
@@ -192,7 +195,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         Some(&selected_ids),
     )?;
-    let dense = mmap_expr_bin(&expr)?;
+    // SAFETY: The generated expression file is private to this run.
+    let dense = unsafe { mmap_expr_bin(&expr) }?;
     assert_eq!(dense.values(), expression);
     assert!(
         dense

@@ -7,7 +7,8 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let input = common::Input::new(data);
-    match mmap_typed_expr(input.path()) {
+    // SAFETY: Each input owns a unique closed file until the view is dropped.
+    match unsafe { mmap_typed_expr(input.path()) } {
         Ok(TypedExprMmap::F32(view)) => {
             assert_eq!(view.values().len(), view.genes() * view.samples());
             if let Some(last) = view.values().last() {

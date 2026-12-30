@@ -42,6 +42,10 @@ The legacy two-column `genes.tsv` format is interpreted as RNA.
 
 ## Run the comparison
 
+The benchmark needs exclusive use of its output directory during each run
+because it times file-backed mappings. The driver creates a private temporary
+directory for this purpose.
+
 The historical paired run used Python 3.12 and the package versions below.
 Use the same interpreter and package versions for both builds.
 

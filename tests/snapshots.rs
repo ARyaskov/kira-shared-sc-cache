@@ -1,6 +1,7 @@
 //! The strict snapshot readers share the mmap format checks and own their bytes.
 
 mod common;
+use common::{mmap_expr_bin, mmap_shared_cache};
 
 use std::fs;
 
@@ -12,9 +13,8 @@ use kira_shared_sc_cache::expr_bin::{
 };
 use kira_shared_sc_cache::{
     ExprBinWriteInput, ExprCacheMode, ExprTransform, Layer, LayerInput, LayerValues,
-    SharedCacheWriteInput, mmap_expr_bin, mmap_shared_cache, read_expr_bin_snapshot,
-    read_shared_cache_owned, read_shared_cache_owned_full, read_shared_cache_snapshot,
-    write_shared_cache,
+    SharedCacheWriteInput, read_expr_bin_snapshot, read_shared_cache_owned,
+    read_shared_cache_owned_full, read_shared_cache_snapshot, write_shared_cache,
 };
 
 #[test]

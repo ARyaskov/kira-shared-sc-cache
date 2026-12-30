@@ -1,6 +1,7 @@
 //! Per-assay statistics regression tests.
 
 mod common;
+use common::{mmap_shared_cache, mmap_shared_cache_with};
 use kira_shared_sc_cache::{modality::*, *};
 #[test]
 fn mixed_assays_have_distinct_denominators() {

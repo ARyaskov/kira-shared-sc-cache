@@ -1,12 +1,12 @@
 //! Scientific layer validation and exact CSC projection tests.
 
 mod common;
+use common::mmap_shared_cache;
 
 use common::TempPath;
 use kira_shared_sc_cache::layers::{CscLayer, LayerError, VelocityPolicy, validate_layer_profile};
 use kira_shared_sc_cache::{
-    Layer, LayerInput, LayerValues, SharedCacheMmap, SharedCacheWriteInput, mmap_shared_cache,
-    write_shared_cache,
+    Layer, LayerInput, LayerValues, SharedCacheMmap, SharedCacheWriteInput, write_shared_cache,
 };
 
 fn open_matrix(layers: &[Layer<'_>]) -> (TempPath, SharedCacheMmap) {

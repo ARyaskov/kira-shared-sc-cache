@@ -1,10 +1,8 @@
 //! Strict and trusted reads regression tests.
 
 mod common;
-use kira_shared_sc_cache::{
-    expr_bin::{ExprOpenMode, mmap_expr_bin_with},
-    *,
-};
+use common::{mmap_expr_bin, mmap_expr_bin_with};
+use kira_shared_sc_cache::{expr_bin::ExprOpenMode, *};
 #[test]
 fn dense_policy_keeps_structural_checks() {
     let path = common::TempPath::file("cache", "policy");

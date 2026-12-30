@@ -1,6 +1,7 @@
 //! Validation status and block dimensions regression tests.
 
 mod common;
+use common::mmap_shared_cache_with;
 use kira_shared_sc_cache::*;
 #[test]
 fn trusted_open_checks_shapes_and_reports_validation() {

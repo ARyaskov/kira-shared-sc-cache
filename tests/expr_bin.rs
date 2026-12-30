@@ -5,14 +5,14 @@ use std::io::Write;
 
 mod common;
 use common::TempPath;
+use common::{mmap_expr_bin, mmap_expr_bin_with};
 
 use kira_shared_sc_cache::{
     ExprBinError, ExprBinWriteInput, ExprCacheMode, ExprTransform, ExprTransformKind, LogBase,
-    crc64_ecma, mmap_expr_bin, write_expr_bin, write_expr_bin_with_metadata,
-    write_expr_bin_with_mode,
+    crc64_ecma, write_expr_bin, write_expr_bin_with_metadata, write_expr_bin_with_mode,
 };
 
-use kira_shared_sc_cache::expr_bin::{ExprOpenMode, mmap_expr_bin_with};
+use kira_shared_sc_cache::expr_bin::ExprOpenMode;
 
 const HEADER_LEN: usize = 128;
 

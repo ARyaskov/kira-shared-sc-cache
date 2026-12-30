@@ -1,16 +1,16 @@
 //! Public expression cache contracts for observed and estimated counts.
 
+mod common;
+use common::{mmap_expr_bin, mmap_expr_bin_with, mmap_expr_counts, mmap_expr_counts_with};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use kira_shared_sc_cache::expr_bin::counts::{
-    ExprCountsWriteInput, mmap_expr_counts, mmap_expr_counts_with, write_expr_counts,
-};
-use kira_shared_sc_cache::expr_bin::{ExprOpenMode, mmap_expr_bin_with};
+use kira_shared_sc_cache::expr_bin::ExprOpenMode;
+use kira_shared_sc_cache::expr_bin::counts::{ExprCountsWriteInput, write_expr_counts};
 use kira_shared_sc_cache::{
     ExprBinError, ExprBinWriteInput, ExprCacheMode, ExprTransform, ExprTransformKind, crc64_ecma,
-    mmap_expr_bin, write_expr_bin, write_expr_bin_with_metadata,
+    write_expr_bin, write_expr_bin_with_metadata,
 };
 
 struct Scratch(PathBuf);

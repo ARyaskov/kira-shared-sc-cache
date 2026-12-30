@@ -64,3 +64,59 @@ impl Drop for TempPath {
         }
     }
 }
+
+// These test-only adapters are exclusive to private fixtures. Tests finish
+// every in-place edit before mapping and use atomic replacement for live views.
+use kira_shared_sc_cache::{
+    ExprBinError, ExprBinMmap, SharedCacheError, SharedCacheMmap, SharedCacheOpenOptions,
+    expr_bin::{ExprOpenMode, TypedExprMmap, counts::ExprCountsMmap},
+};
+
+pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::mmap_shared_cache(path) }
+}
+
+pub fn mmap_shared_cache_with(
+    path: &Path,
+    policy: &SharedCacheOpenOptions,
+) -> Result<SharedCacheMmap, SharedCacheError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::mmap_shared_cache_with(path, policy) }
+}
+
+pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::expr_bin::mmap_expr_bin(path) }
+}
+
+pub fn mmap_expr_bin_with(path: &Path, policy: ExprOpenMode) -> Result<ExprBinMmap, ExprBinError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::expr_bin::mmap_expr_bin_with(path, policy) }
+}
+
+pub fn mmap_expr_counts(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::expr_bin::counts::mmap_expr_counts(path) }
+}
+
+pub fn mmap_expr_counts_with(
+    path: &Path,
+    policy: ExprOpenMode,
+) -> Result<ExprCountsMmap, ExprBinError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::expr_bin::counts::mmap_expr_counts_with(path, policy) }
+}
+
+pub fn mmap_typed_expr(path: &Path) -> Result<TypedExprMmap, ExprBinError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::expr_bin::mmap_typed_expr(path) }
+}
+
+pub fn mmap_typed_expr_with(
+    path: &Path,
+    policy: ExprOpenMode,
+) -> Result<TypedExprMmap, ExprBinError> {
+    // SAFETY: Only immutable test fixtures are passed to this adapter.
+    unsafe { kira_shared_sc_cache::expr_bin::mmap_typed_expr_with(path, policy) }
+}

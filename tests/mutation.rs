@@ -4,14 +4,12 @@ use std::{fs, path::Path};
 
 mod common;
 use common::TempPath;
-use kira_shared_sc_cache::expr_bin::counts::{
-    ExprCountsWriteInput, mmap_expr_counts, write_expr_counts,
-};
+use common::{mmap_expr_bin, mmap_expr_counts, mmap_shared_cache, mmap_shared_cache_with};
+use kira_shared_sc_cache::expr_bin::counts::{ExprCountsWriteInput, write_expr_counts};
 use kira_shared_sc_cache::{
     ExprBinWriteInput, ExprCacheMode, ExprTransform, Layer, LayerInput, LayerValues, MatrixState,
     Provenance, SharedCacheOpenOptions, SharedCacheWriteInput, SourceFile, crc64_ecma,
-    mmap_expr_bin, mmap_shared_cache, mmap_shared_cache_with, write_expr_bin_with_metadata,
-    write_shared_cache,
+    write_expr_bin_with_metadata, write_shared_cache,
 };
 
 fn mutated(original: &[u8], offset: usize) -> Vec<u8> {

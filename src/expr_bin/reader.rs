@@ -2,10 +2,20 @@ use super::*;
 
 /// Map and fully validate a floating-point `expr.bin` file.
 ///
-/// Keep the backing file immutable while the view exists. See
-/// [`mmap_expr_bin_with`] and [`read_expr_bin_snapshot`].
-pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
-    mmap_expr_bin_with(path, ExprOpenMode::Strict)
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_expr_bin_snapshot`]. Validation does not enforce immutability.
+///
+/// ```compile_fail,E0133
+/// use kira_shared_sc_cache::expr_bin::mmap_expr_bin;
+/// let _ = mmap_expr_bin(std::path::Path::new("input.bin"));
+/// ```
+pub unsafe fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
+    // SAFETY: The caller guarantees immutability for the entire mapping.
+    unsafe { mmap_expr_bin_with(path, ExprOpenMode::Strict) }
 }
 /// Validation policy for expression files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,16 +28,23 @@ pub enum ExprOpenMode {
 }
 /// Map with an explicit validation policy.
 ///
-/// The backing file must remain unchanged until the view and its borrows
-/// are dropped. Direct writes and truncation from any process violate this
-/// requirement, even in strict mode. Atomic replacement by the library's
-/// writer leaves the mapped file alone. For a potentially modified input use
-/// [`read_expr_bin_snapshot`].
-pub fn mmap_expr_bin_with(path: &Path, policy: ExprOpenMode) -> Result<ExprBinMmap, ExprBinError> {
-    open_dense(path, Some(ValueType::F32), policy).map(|(_, mapping)| mapping)
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_expr_bin_snapshot`]. Validation does not enforce immutability.
+pub unsafe fn mmap_expr_bin_with(
+    path: &Path,
+    policy: ExprOpenMode,
+) -> Result<ExprBinMmap, ExprBinError> {
+    // SAFETY: The caller guarantees immutability for the entire mapping.
+    unsafe { open_dense(path, Some(ValueType::F32), policy) }.map(|(_, mapping)| mapping)
 }
 
-pub(super) fn open_dense(
+/// # Safety
+/// The caller guarantees the file is immutable throughout the mapping.
+pub(super) unsafe fn open_dense(
     path: &Path,
     expected_type: Option<ValueType>,
     policy: ExprOpenMode,
@@ -45,7 +62,7 @@ pub(super) fn open_dense(
         });
     }
 
-    // SAFETY: read-only mapping; producers replace the file atomically.
+    // SAFETY: The caller guarantees no in-place changes until the view is dropped.
     let mmap = unsafe { Mmap::map(&file).map_err(io)? };
     #[cfg(unix)]
     {

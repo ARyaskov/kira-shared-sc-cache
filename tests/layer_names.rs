@@ -1,6 +1,7 @@
 //! Layer name validation regression tests.
 
 mod common;
+use common::mmap_shared_cache;
 use kira_shared_sc_cache::*;
 #[test]
 fn layer_names_round_trip_or_leave_destination_untouched() {

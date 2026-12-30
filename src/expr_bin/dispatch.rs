@@ -15,21 +15,36 @@ pub enum TypedExprMmap {
 
 /// Open an immutable expression cache and dispatch on its stored type in one mapping.
 ///
-/// See [`mmap_typed_expr_with`] for the mapping's immutability requirement.
-pub fn mmap_typed_expr(path: &Path) -> Result<TypedExprMmap, ExprBinError> {
-    mmap_typed_expr_with(path, ExprOpenMode::Strict)
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_typed_expr_snapshot`]. Validation does not enforce immutability.
+///
+/// ```compile_fail,E0133
+/// use kira_shared_sc_cache::expr_bin::mmap_typed_expr;
+/// let _ = mmap_typed_expr(std::path::Path::new("input.bin"));
+/// ```
+pub unsafe fn mmap_typed_expr(path: &Path) -> Result<TypedExprMmap, ExprBinError> {
+    // SAFETY: The caller guarantees immutability for the entire mapping.
+    unsafe { mmap_typed_expr_with(path, ExprOpenMode::Strict) }
 }
 
 /// Open an immutable expression cache with the selected validation policy.
 ///
-/// The header decides the result variant, even for an empty matrix. Keep
-/// the backing file immutable until the view and its borrows are dropped.
-/// Use [`read_typed_expr_snapshot`] when the file could change in place.
-pub fn mmap_typed_expr_with(
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_typed_expr_snapshot`]. Validation does not enforce immutability.
+pub unsafe fn mmap_typed_expr_with(
     path: &Path,
     policy: ExprOpenMode,
 ) -> Result<TypedExprMmap, ExprBinError> {
-    open_dense(path, None, policy).map(wrap)
+    // SAFETY: The caller guarantees immutability for the entire mapping.
+    unsafe { open_dense(path, None, policy) }.map(wrap)
 }
 
 /// Read and strictly validate a private snapshot with the header's value type.

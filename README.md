@@ -177,14 +177,14 @@ fn write_cache_with_layers(path: &Path) -> Result<(), Box<dyn std::error::Error>
 }
 ```
 
-### Read (mmap)
+### Read a private snapshot
 
 ```rust
 use std::path::Path;
-use kira_shared_sc_cache::mmap_shared_cache;
+use kira_shared_sc_cache::read_shared_cache_snapshot;
 
 fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let cache = mmap_shared_cache(path)?;
+    let cache = read_shared_cache_snapshot(path)?;
 
     let n_genes = cache.n_genes();
     let n_cells = cache.n_cells();
@@ -240,12 +240,15 @@ always run.
 use std::path::Path;
 use kira_shared_sc_cache::{AccessPattern, SharedCacheOpenOptions, mmap_shared_cache_with};
 
-fn open_fast(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// # Safety
+/// No process may edit or truncate the backing file during this call.
+unsafe fn open_fast(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let options = SharedCacheOpenOptions {
         access: AccessPattern::Random, // madvise hint after validation
         ..SharedCacheOpenOptions::TRUSTED         // no payload CRC, no CSC scan
     };
-    let cache = mmap_shared_cache_with(path, &options)?;
+    // SAFETY: The view stays within this call and the caller protects the file.
+    let cache = unsafe { mmap_shared_cache_with(path, &options)? };
     let _ = cache.nnz();
     Ok(())
 }
@@ -302,10 +305,10 @@ validation remains the default. Check `validation_status()` on the mapping.
 
 ```rust
 use std::path::Path;
-use kira_shared_sc_cache::{ExprTransformKind, mmap_expr_bin};
+use kira_shared_sc_cache::{ExprTransformKind, read_expr_bin_snapshot};
 
 fn read_expr(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let expr = mmap_expr_bin(path)?;
+    let expr = read_expr_bin_snapshot(path)?;
 
     let genes = expr.genes();
     let samples = expr.samples();
@@ -383,6 +386,11 @@ retain feature IDs, feature types, provenance and layers. The original
 MIT
 
 ### Choosing byte storage
+
+All file-backed `mmap_*` constructors are unsafe, including strict opens.
+Call them only when the backing file is protected against in-place changes
+throughout the mapping lifetime. For arbitrary paths, migrate to the safe
+`read_*_snapshot` APIs. This API change leaves both v1 layouts unchanged.
 
 Use file mappings only if the file remains immutable for the lifetime of
 the view and every borrow. Atomic replacement is safe. In-place writes or

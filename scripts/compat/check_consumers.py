@@ -46,6 +46,12 @@ def stage(source, destination, version):
     manifest.write_text(changed, encoding="utf-8")
 
 
+def use_snapshots(root, path):
+    # Arbitrary CLI paths cannot guarantee immutability for a file mapping.
+    substitute(root, path, "mmap_shared_cache,", "read_shared_cache_snapshot,")
+    substitute(root, path, "mmap_shared_cache(", "read_shared_cache_snapshot(")
+
+
 def update_matrix(root):
     path = "src/integration.rs"
     substitute(root, path, "cache.n_genes as u64, cache.n_cells as u64",
@@ -98,6 +104,8 @@ pub fn expression_counts(
     }
 }""")
     path = "src/execution/mod.rs"
+    for source in (path, "tests/interoperability.rs", "tests/consumers.rs"):
+        use_snapshots(root, source)
     substitute(root, path, "                    | InputFormat::KiraCache\n            ))",
                "                    | InputFormat::KiraCache\n                    | InputFormat::ExprBin\n            ))")
     substitute(root, path, "identity::bind(cli, &mapping.genes, &mapping.barcodes)?;", """let features = mapping.feature_ids().unwrap_or_else(|| mapping.genes());
@@ -112,8 +120,8 @@ pub fn expression_counts(
     substitute(root, path, """            use kira_matrix::integration::{expression, kira_shared_sc_cache::mmap_expr_bin};
             let mapping = mmap_expr_bin(&input.input)?;
             execute_expression(cli, expression(&mapping), stdout)""", """            use kira_matrix::integration::{expression, expression_counts};
-            use kira_matrix::integration::kira_shared_sc_cache::expr_bin::{TypedExprMmap, mmap_typed_expr};
-            match mmap_typed_expr(&input.input)? {
+            use kira_matrix::integration::kira_shared_sc_cache::expr_bin::{TypedExprMmap, read_typed_expr_snapshot};
+            match read_typed_expr_snapshot(&input.input)? {
                 TypedExprMmap::F32(mapping) => execute_expression(cli, expression(&mapping), stdout),
                 TypedExprMmap::U64(mapping) => execute_expression(cli, expression_counts(&mapping), stdout),
             }""")
@@ -154,13 +162,15 @@ def update_atac(root):
 """)
     substitute(root, path, "            values_u32: &counts,\n", "            values_u32: &counts,\n            ..Default::default()\n")
     substitute(root, "tests/interchange.rs", '        assert_eq!(m.genes, ["p2", "p1"]);', '''        assert_eq!(m.genes, ["p2", "p1"]);
-        let mapped = kira_shared_sc_cache::mmap_shared_cache(&root.join("shared/atac.kira-organelle.bin")).unwrap();
+        let mapped = kira_shared_sc_cache::read_shared_cache_snapshot(&root.join("shared/atac.kira-organelle.bin")).unwrap();
         assert_eq!(mapped.feature_ids().unwrap().to_vec(), ["p2", "p1"]);
         assert_eq!(mapped.feature_types().unwrap().to_vec(), ["Peaks", "Peaks"]);''')
 
 
 def update_spliceqc(root):
     path = "src/expression/mmap.rs"
+    substitute(root, path, "mmap_shared_cache}", "read_shared_cache_snapshot}")
+    substitute(root, path, "mmap_shared_cache(", "read_shared_cache_snapshot(")
     before = """        let n_genes = cache.n_genes;
         let n_cells = cache.n_cells;
         let gene_symbols = cache.genes.clone();
@@ -209,6 +219,7 @@ def update_spliceqc(root):
         );"""
     substitute(root, path, before, after)
     path = "tests/pipeline_shared_cache.rs"
+    substitute(root, path, "mmap_shared_cache(", "read_shared_cache_snapshot(")
     # The original manual fixture writes the previous KORG layout.
     # Exercise the public writer with the new checksummed layout and explicit RNA labels.
     start = "fn write_valid_cache(path: &Path) {"

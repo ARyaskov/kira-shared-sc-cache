@@ -5,13 +5,13 @@ use std::io::{Seek, SeekFrom, Write};
 
 mod common;
 use common::TempPath;
+use common::{mmap_shared_cache, mmap_shared_cache_with};
 
 use kira_shared_sc_cache::{
     AccessPattern, Layer, LayerDtype, LayerInput, LayerValues, MatrixState, Provenance,
     SHARED_CACHE_BASENAME, SharedCacheError, SharedCacheOpenOptions, SharedCacheWriteInput,
-    SourceFile, crc64_ecma, mmap_shared_cache, mmap_shared_cache_with, read_shared_cache_header,
-    read_shared_cache_owned, resolve_shared_cache_filename, validate_dimensions,
-    write_shared_cache,
+    SourceFile, crc64_ecma, read_shared_cache_header, read_shared_cache_owned,
+    resolve_shared_cache_filename, validate_dimensions, write_shared_cache,
 };
 
 const HEADER_SIZE: usize = 256;

@@ -116,21 +116,36 @@ pub fn write_expr_counts_with_ids(
 
 /// Map and fully validate an exact integer expression file.
 ///
-/// Keep the backing file immutable until the view and its borrows are
-/// dropped. For other inputs use [`read_expr_counts_snapshot`].
-pub fn mmap_expr_counts(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
-    mmap_expr_counts_with(path, super::ExprOpenMode::Strict)
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_expr_counts_snapshot`]. Validation does not enforce immutability.
+///
+/// ```compile_fail,E0133
+/// use kira_shared_sc_cache::expr_bin::counts::mmap_expr_counts;
+/// let _ = mmap_expr_counts(std::path::Path::new("input.bin"));
+/// ```
+pub unsafe fn mmap_expr_counts(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
+    // SAFETY: The caller guarantees immutability for the entire mapping.
+    unsafe { mmap_expr_counts_with(path, super::ExprOpenMode::Strict) }
 }
 /// Map exact counts with the selected validation policy.
 ///
-/// The backing file must remain unchanged until the view and all borrows
-/// are dropped. See [`super::mmap_expr_bin_with`].
-pub fn mmap_expr_counts_with(
+/// # Safety
+///
+/// The caller must prevent in-place changes (including truncation) by any
+/// process from opening the file until all views and borrows are dropped.
+/// Atomic replacement is allowed. If this cannot be guaranteed, use
+/// [`read_expr_counts_snapshot`]. Validation does not enforce immutability.
+pub unsafe fn mmap_expr_counts_with(
     path: &Path,
     policy: super::ExprOpenMode,
 ) -> Result<ExprCountsMmap, ExprBinError> {
     Ok(ExprCountsMmap {
-        inner: open_dense(path, Some(ValueType::U64), policy)?.1,
+        // SAFETY: The caller guarantees immutability for the entire mapping.
+        inner: unsafe { open_dense(path, Some(ValueType::U64), policy) }?.1,
     })
 }
 

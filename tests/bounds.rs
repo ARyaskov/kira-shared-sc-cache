@@ -1,6 +1,7 @@
 //! Reader bounds and truncated header regression tests.
 
 mod common;
+use common::{mmap_expr_bin, mmap_shared_cache};
 use kira_shared_sc_cache::*;
 #[test]
 fn short_expression_headers_fail_even_with_full_payload() {
