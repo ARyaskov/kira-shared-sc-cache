@@ -19,10 +19,10 @@ The `kira-spliceqc` internal
 `KIRAEXP1` scratch format is independent of shared `KIRAMTX` expression caches.
 
 The rehearsal checks migration of stable feature IDs, observation and sample
-labels, the ATAC `Peaks` feature type and missing metadata. SpliceQC accepts
-caches without feature type metadata and rejects known non-RNA
-features with an explicit diagnostic. A mixed-modality input must first be
-filtered to RNA so its library sizes have the right denominator.
+labels and the ATAC `Peaks` feature type. SpliceQC requires explicit
+`Gene Expression` types for all rows. Rebuild unannotated caches with
+verified RNA annotations. Filter mixed-modality inputs to RNA before QC
+so the library size includes only the intended features.
 
 The migration script targets matrix `30ed486`, ATAC `eb05cbc` and spliceqc
 `8fc91bc`. It fails when a replacement is ambiguous. Apply the equivalent

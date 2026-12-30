@@ -36,6 +36,7 @@ fn build_blocks<'a>(
                 "feature_types length must equal n_genes",
             ));
         }
+        validate_assays(path, types.iter().map(String::as_str))?;
         blocks.push(PendingBlock {
             kind: BlockKind::FeatureTypes,
             flags: 0,

@@ -151,8 +151,8 @@ impl SharedCacheMmap {
     }
 
     /// 10x `feature_type` per row (e.g. `Gene Expression`,
-    /// `Antibody Capture`). `None` when not recorded; consumers should then
-    /// treat every row as a gene.
+    /// `Antibody Capture`). Missing metadata means the assay is unknown.
+    /// Confirm the source modality before using an all-row sum for RNA QC.
     pub fn feature_types(&self) -> Option<StringTableView<'_>> {
         self.feature_types_table
             .as_ref()
@@ -469,6 +469,19 @@ unsafe fn stats_slice<'a, T: crate::bytes::LeBytes>(
     }
     // SAFETY: forwarded from the caller contract.
     Ok(unsafe { section_slice::<T>(mmap, r) })
+}
+
+fn validate_assays<'a>(
+    path: &Path,
+    mut types: impl Iterator<Item = &'a str>,
+) -> Result<(), SharedCacheError> {
+    if let Some(row) = types.position(|kind| kind.trim().is_empty()) {
+        return Err(format_error(
+            path,
+            &format!("blank feature type at row {row}"),
+        ));
+    }
+    Ok(())
 }
 
 /// Identifiers used as join keys (barcodes, feature IDs) must be unique.

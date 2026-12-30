@@ -48,3 +48,48 @@ fn mixed_assays_have_distinct_denominators() {
         Err(ModalityError::MissingTypes)
     );
 }
+
+#[test]
+fn reject_blank_types_without_restricting_the_vocabulary() {
+    let path = common::TempPath::file("cache", "assays");
+    let input = SharedCacheWriteInput {
+        genes: &["A".into(), "B".into()],
+        barcodes: &["cell".into()],
+        col_ptr: &[0, 2],
+        row_idx: &[0, 1],
+        values_u32: &[5, 7],
+        feature_types: Some(&["Gene Expression".into(), "Custom".into()]),
+        ..Default::default()
+    };
+    write_shared_cache(&path, &input).unwrap();
+    assert_eq!(
+        mmap_shared_cache(&path)
+            .unwrap()
+            .cell_libsize_for("Custom")
+            .unwrap(),
+        [7]
+    );
+    let mut bytes = std::fs::read(&path).unwrap();
+    for bad in ["", "  ", "\t"] {
+        let malformed = SharedCacheWriteInput {
+            feature_types: Some(&["Gene Expression".into(), bad.into()]),
+            ..input
+        };
+        assert!(write_shared_cache(&path, &malformed).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    let i = bytes.windows(6).position(|v| v == b"Custom").unwrap();
+    bytes[i..i + 6].fill(b' ');
+    let payload = crc64_ecma(&bytes[256..]);
+    bytes[128..136].copy_from_slice(&payload.to_le_bytes());
+    bytes[120..128].fill(0);
+    let header = crc64_ecma(&bytes[..256]);
+    bytes[120..128].copy_from_slice(&header.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    assert!(
+        mmap_shared_cache(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("blank feature type")
+    );
+}

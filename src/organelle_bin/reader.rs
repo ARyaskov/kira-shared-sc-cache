@@ -333,8 +333,11 @@ fn decode_blocks(
             }
             BlockKind::FeatureTypes => {
                 expect_plain("FeatureTypes")?;
-                StringTableView::validate(payload, Some(n_genes), "feature_types")
+                let types = StringTableView::validate(payload, Some(n_genes), "feature_types")
                     .map_err(|m| format_error(path, &m))?;
+                if stats.is_some() {
+                    validate_assays(path, types.iter())?;
+                }
                 out.feature_types_table = Some(r.clone());
             }
             BlockKind::Provenance => {

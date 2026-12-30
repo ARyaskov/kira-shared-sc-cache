@@ -182,7 +182,10 @@ def update_spliceqc(root):
             }
             libsizes[cell] = sum;
         }"""
-    after = """        if cache.feature_types().is_some_and(|types| types.iter().any(|t| t != "Gene Expression")) {
+    after = """        let types = cache.feature_types().ok_or_else(|| InputError::InvalidSharedCache(
+            "spliceqc requires explicit Gene Expression feature types; rebuild the cache with RNA annotations".into(),
+        ))?;
+        if types.iter().any(|kind| kind != "Gene Expression") {
             return Err(InputError::InvalidSharedCache(
                 "spliceqc requires Gene Expression features; select the RNA modality before QC".into(),
             ));
@@ -207,6 +210,27 @@ def update_spliceqc(root):
         );"""
     substitute(root, path, before, after)
     path = "tests/pipeline_shared_cache.rs"
+    # The original manual fixture writes the previous KORG layout.
+    # Exercise the public writer with the new checksummed layout and explicit RNA labels.
+    start = "fn write_valid_cache(path: &Path) {"
+    end = "#[test]\nfn prefix_detection_prefixed_and_non_prefixed()"
+    old_fixtures = (root / path).read_text(encoding="utf-8").split(start, 1)[1].split(end, 1)[0]
+    substitute(root, path, start + old_fixtures + end, '''fn write_valid_cache(path: &Path) {
+    let genes = ["SNRPC", "SF3A1", "SF3B1", "SRSF1", "HNRNPA1"].map(str::to_owned);
+    let barcodes = ["cell1", "cell2"].map(str::to_owned);
+    let types = genes.each_ref().map(|_| String::from("Gene Expression"));
+    kira_shared_sc_cache::write_shared_cache(
+        path,
+        &kira_shared_sc_cache::SharedCacheWriteInput {
+            genes: &genes, barcodes: &barcodes, col_ptr: &[0, 3, 5],
+            row_idx: &[0, 1, 4, 2, 3], values_u32: &[1; 5],
+            feature_types: Some(&types), ..Default::default()
+        },
+    ).unwrap();
+}
+
+''' + end)
+    substitute(root, path, "use kira_spliceqc::input::shared_cache::crc64_ecma;\n", "")
     for old, new in [
         ("cache.n_genes,", "cache.n_genes(),"),
         ("cache.n_cells,", "cache.n_cells(),"),
@@ -221,26 +245,28 @@ def update_spliceqc(root):
     with (root / path).open("a", encoding="utf-8") as tests:
         tests.write('''
 #[test]
-fn cache_reads_feature_ids_but_rejects_mixed_modality() {
+fn cache_reads_feature_ids_and_requires_unmixed_rna() {
     use kira_shared_sc_cache::{SharedCacheWriteInput, write_shared_cache};
     let temp = tempdir().unwrap();
     let file = temp.path().join("kira-organelle.bin");
     let genes = ["shared".into(), "shared".into()];
     let ids = ["ENSG00002".into(), "ENSG00001".into()];
     let barcodes = ["A".into(), "B".into()];
-    for second_type in ["Gene Expression", "Antibody Capture"] {
+    for second_type in [Some("Gene Expression"), Some("Antibody Capture"), None] {
+        let feature_types =
+            second_type.map(|kind| ["Gene Expression".to_owned(), kind.to_owned()]);
         write_shared_cache(
             &file,
             &SharedCacheWriteInput {
                 genes: &genes, feature_ids: Some(&ids),
-                feature_types: Some(&["Gene Expression".into(), second_type.into()]),
+                feature_types: feature_types.as_ref().map(|labels| labels.as_slice()),
                 barcodes: &barcodes, col_ptr: &[0, 2, 3],
                 row_idx: &[0, 1, 1], values_u32: &[2, 7, 5],
                 ..Default::default()
             },
         ).unwrap();
         let opened = MmapExpressionMatrix::open_shared_cache(&file);
-        if second_type == "Gene Expression" {
+        if second_type == Some("Gene Expression") {
             let matrix = opened.unwrap();
             assert_eq!(matrix.gene_id(0), "ENSG00002");
             assert_eq!(matrix.gene_id(1), "ENSG00001");
@@ -248,7 +274,12 @@ fn cache_reads_feature_ids_but_rejects_mixed_modality() {
             assert_eq!(matrix.libsize(0), 9);
             assert_eq!(matrix.libsize(1), 5);
         } else {
-            assert!(opened.unwrap_err().to_string().contains("select the RNA modality"));
+            let expected = if second_type.is_none() {
+                "requires explicit Gene Expression feature types"
+            } else {
+                "select the RNA modality"
+            };
+            assert!(opened.unwrap_err().to_string().contains(expected));
         }
     }
 }
@@ -289,7 +320,8 @@ def verify(args, staged, library, env):
             "kira-atac": [("interchange", "shared_cache_preserves_peak_order_and_checks_count_width")],
             "kira-spliceqc": [
                 ("pipeline_shared_cache", "shared_cache_read_mmap_validation_and_traversal"),
-                ("pipeline_shared_cache", "cache_reads_feature_ids_but_rejects_mixed_modality"),
+                ("pipeline_shared_cache", "cache_reads_feature_ids_and_requires_unmixed_rna"),
+                ("pipeline_shared_cache", "pipeline_mode_uses_cache_when_present"),
             ],
         }
         for target, test in targets[name]:

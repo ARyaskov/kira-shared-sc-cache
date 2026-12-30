@@ -141,7 +141,9 @@ ASCII string `123456789` is `0x6C40DF5F0B497347`.
 
 A reader MUST require each of the three statistics blocks exactly once,
 including for empty matrices and trusted opens. Other blocks are optional.
-Missing metadata means the producer did not record it.
+Missing metadata means the producer did not record it. Missing FeatureTypes
+does not establish RNA identity. If present, every type must contain at
+least one non-whitespace character. Custom assay labels are allowed.
 
 ### 5.1 Block table
 
