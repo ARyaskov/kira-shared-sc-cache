@@ -1,5 +1,6 @@
-//! `expr.bin`: dense `genes x samples` `f32` matrix with a transform
-//! descriptor and optional axis names. See CACHE_FILE.md §6.
+//! `expr.bin`: dense row-major `genes x samples` matrix with `f32` values or
+//! exact `u64` counts, a transform descriptor and optional axis names.
+//! See CACHE_FILE.md §6.
 
 mod layout;
 mod reader;
@@ -7,10 +8,10 @@ mod transform;
 mod writer;
 
 use layout::{Layout, canonical_layout};
+use reader::open_dense;
 pub use reader::{ExprOpenMode, mmap_expr_bin, mmap_expr_bin_with};
-use reader::{map_dense_file, open_modern};
 pub use transform::{ExprCacheMode, ExprTransform, ExprTransformKind, LogBase};
-use writer::{DenseInput, DenseValues, value_width, write_dense};
+use writer::{DenseInput, DenseValues, write_dense};
 pub use writer::{
     write_expr_bin, write_expr_bin_with_ids, write_expr_bin_with_metadata, write_expr_bin_with_mode,
 };
@@ -35,15 +36,36 @@ pub mod counts;
 
 const MAGIC: &[u8; 8] = b"KIRAMTX\0";
 /// Format version written by this crate.
-const VERSION: u32 = 2;
-/// Legacy header: magic, version, genes, samples, flags.
-const HEADER_LEN_V1: usize = 24;
-/// Current header, padded to two section boundaries.
-const HEADER_LEN_V2: usize = 128;
+const VERSION: u32 = 1;
+/// Header padded to two section boundaries.
+const HEADER_LEN: usize = 128;
 const HAS_IDS: u32 = 1 << 8;
+const U64_COUNTS: u32 = 1 << 9;
 const MODE_MASK: u32 = 0xFF;
 
 const WRITE_BUF: usize = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueType {
+    F32,
+    U64,
+}
+
+impl ValueType {
+    fn width(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::U64 => 8,
+        }
+    }
+
+    fn flag(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::U64 => U64_COUNTS,
+        }
+    }
+}
 
 /// Errors of the `expr.bin` reader and writer.
 #[derive(Debug, Error)]
@@ -129,7 +151,6 @@ pub struct ExprBinWriteInput<'a> {
 pub struct ExprBinMmap {
     validation: crate::organelle_bin::ValidationStatus,
     mmap: Mmap,
-    version: u32,
     genes: usize,
     samples: usize,
     mode: ExprCacheMode,
@@ -138,7 +159,7 @@ pub struct ExprBinMmap {
     gene_names_table: Option<Range<usize>>,
     sample_names_table: Option<Range<usize>>,
     feature_ids_table: Option<Range<usize>>,
-    data_crc64: Option<u64>,
+    data_crc64: u64,
 }
 
 impl ExprBinMmap {
@@ -153,9 +174,9 @@ impl ExprBinMmap {
             .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
-    /// On-disk format version (1 = legacy, 2 = current).
+    /// On-disk format version.
     pub fn version(&self) -> u32 {
-        self.version
+        VERSION
     }
 
     /// Number of rows.
@@ -173,7 +194,7 @@ impl ExprBinMmap {
         self.mode
     }
 
-    /// Transform descriptor; `ExprTransform::UNKNOWN` for legacy files.
+    /// Descriptor for the transformation recorded by the producer.
     pub fn transform(&self) -> ExprTransform {
         self.transform
     }
@@ -192,15 +213,16 @@ impl ExprBinMmap {
             .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
     }
 
-    /// Recorded payload checksum. Consult `validation_status()` for verification; `None` for legacy version 1 files.
+    /// Recorded payload checksum. This format always records one.
+    /// Consult `validation_status()` for verification.
     pub fn data_crc64(&self) -> Option<u64> {
-        self.data_crc64
+        Some(self.data_crc64)
     }
 
     /// The dense row-major buffer, `genes * samples` entries.
     pub fn values(&self) -> &[f32] {
         // SAFETY: the range was validated on open, starts on a 4-byte
-        // boundary (24 for v1, 128 for v2) and is genes * samples * 4 long.
+        // boundary at offset 128 and is genes * samples * 4 bytes long.
         unsafe { section_slice::<f32>(&self.mmap, &self.values_range) }
     }
 

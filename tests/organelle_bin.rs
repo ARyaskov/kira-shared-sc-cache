@@ -26,7 +26,7 @@ fn resign(bytes: &mut [u8]) {
     bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
 }
 
-/// Turn a freshly written file into its pre-1.2 shape: drop the block table
+/// Simulate a missing block table by dropping the table
 /// and payloads, zero the block header fields and re-sign.
 fn strip_blocks(bytes: &[u8]) -> Vec<u8> {
     let nnz = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
@@ -419,65 +419,43 @@ fn rejects_corrupted_payload_via_data_crc64() {
 }
 
 #[test]
-fn accepts_legacy_format_1_0_without_payload_checksum() {
-    let path = temp_file("legacy_1_0");
+fn rejects_files_without_required_table_even_with_valid_header_crc() {
+    let path = temp_file("missing_table");
     write_tiny(&path);
-
     let mut bytes = strip_blocks(&std::fs::read(&path).unwrap());
-    bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
-    bytes[128..136].fill(0);
-    bytes[120..128].fill(0);
-    let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
-    bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
-
-    let view = mmap_shared_cache(&path).expect("legacy 1.0 must still open");
-    assert_eq!(view.data_crc64(), None);
-    assert_eq!(view.nnz(), 4);
-    assert_eq!(view.cell_libsize(), None);
-    assert_eq!(view.cell_n_detected(1), 2);
-}
-
-#[test]
-fn rejects_legacy_format_1_0_with_nonzero_data_crc64() {
-    let path = temp_file("legacy_bad");
-    write_tiny(&path);
-
-    let mut bytes = strip_blocks(&std::fs::read(&path).unwrap());
-    bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
-    bytes[120..128].fill(0);
-    let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
-    bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
-    std::fs::write(&path, &bytes).unwrap();
-
-    assert!(matches!(
-        mmap_shared_cache(&path),
-        Err(SharedCacheError::Format { .. })
-    ));
-}
-
-#[test]
-fn accepts_future_minor_version_and_rejects_other_major() {
-    let path = temp_file("future_minor");
-    write_tiny(&path);
-
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[6..8].copy_from_slice(&3u16.to_le_bytes());
-    resign(&mut bytes);
-    std::fs::write(&path, &bytes).unwrap();
-    let view = mmap_shared_cache(&path).expect("minor versions are additive");
-    assert_eq!(view.format_version(), (1, 3));
-    assert!(view.unknown_block_kinds().is_empty());
-
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[4..6].copy_from_slice(&2u16.to_le_bytes());
-    resign(&mut bytes);
-    std::fs::write(&path, &bytes).unwrap();
-    match mmap_shared_cache(&path) {
-        Err(SharedCacheError::Format { message, .. }) => {
-            assert!(message.contains("major version"), "unexpected: {message}");
+    for clear_checksum in [false, true] {
+        if clear_checksum {
+            bytes[128..136].fill(0);
+            bytes[120..128].fill(0);
+            let header_crc = crc64_ecma(&bytes[..HEADER_SIZE]);
+            bytes[120..128].copy_from_slice(&header_crc.to_le_bytes());
         }
-        other => panic!("expected Format error, got {other:?}"),
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_shared_cache_header(&path).is_err());
+        assert!(validate_dimensions(&path).is_err());
+        assert!(mmap_shared_cache(&path).is_err());
+        assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
+    }
+}
+
+#[test]
+fn only_korg_v1_is_supported() {
+    let path = temp_file("version");
+    write_tiny(&path);
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[..8], b"KORG\x01\x00\x00\x00");
+    let view = mmap_shared_cache(&path).unwrap();
+    assert_eq!(view.format_version(), (1, 0));
+    assert!(view.validation_status().checksum_verified);
+    drop(view);
+    for (major, minor) in [(1u16, 1u16), (1, 2), (1, 3), (0, 0), (2, 0)] {
+        bytes[4..6].copy_from_slice(&major.to_le_bytes());
+        bytes[6..8].copy_from_slice(&minor.to_le_bytes());
+        resign(&mut bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(read_shared_cache_header(&path).is_err());
+        assert!(mmap_shared_cache(&path).is_err());
+        assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
     }
 }
 
@@ -617,14 +595,14 @@ fn roundtrip_feature_identity_and_provenance_blocks() {
     assert_eq!(view.nnz(), 4);
     assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
 
-    // Header advertises six blocks (3 metadata + 3 stats) and format minor 2.
+    // Header advertises six blocks (3 metadata + 3 stats) and format minor 0.
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()), 2);
+    assert_eq!(u16::from_le_bytes(bytes[6..8].try_into().unwrap()), 0);
     assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 6);
 }
 
 #[test]
-fn file_without_blocks_reports_absent_metadata() {
+fn file_with_only_statistics_reports_absent_metadata() {
     let path = temp_file("no_blocks");
     write_tiny(&path);
     let view = mmap_shared_cache(&path).expect("mmap");
@@ -635,35 +613,6 @@ fn file_without_blocks_reports_absent_metadata() {
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(u64::from_le_bytes(bytes[96..104].try_into().unwrap()), 3);
     assert!(view.cell_libsize().is_some());
-}
-
-#[test]
-fn accepts_format_1_1_file_without_block_table() {
-    let path = temp_file("legacy_1_1");
-    write_tiny(&path);
-    let mut bytes = strip_blocks(&std::fs::read(&path).unwrap());
-    bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
-    resign(&mut bytes);
-    std::fs::write(&path, &bytes).unwrap();
-    let view = mmap_shared_cache(&path).expect("1.1 must still open");
-    assert_eq!(view.provenance(), None);
-    assert_eq!(view.gene_totals(), None);
-}
-
-#[test]
-fn rejects_block_table_in_format_1_1_header() {
-    let path = temp_file("blocks_in_1_1");
-    write_tiny_with_blocks(&path);
-    let mut bytes = std::fs::read(&path).unwrap();
-    bytes[6..8].copy_from_slice(&1u16.to_le_bytes());
-    resign(&mut bytes);
-    std::fs::write(&path, &bytes).unwrap();
-    match mmap_shared_cache(&path) {
-        Err(SharedCacheError::Format { message, .. }) => {
-            assert!(message.contains("n_blocks"), "unexpected: {message}");
-        }
-        other => panic!("expected Format error, got {other:?}"),
-    }
 }
 
 #[test]
@@ -738,8 +687,7 @@ fn rejects_unsorted_or_unknown_block_kinds() {
     std::fs::write(&path, &bytes).unwrap();
     assert!(mmap_shared_cache(&path).is_err());
 
-    // Unknown kind in order (last entry, GeneNCells=6 relabelled 99): skipped
-    // and reported, the rest of the file stays usable.
+    // An extension cannot replace mandatory GeneNCells, even in trusted mode.
     let mut bytes = original.clone();
     let last = table + 5 * 64;
     assert_eq!(
@@ -749,10 +697,30 @@ fn rejects_unsorted_or_unknown_block_kinds() {
     bytes[last..last + 4].copy_from_slice(&99u32.to_le_bytes());
     resign(&mut bytes);
     std::fs::write(&path, &bytes).unwrap();
-    let view = mmap_shared_cache(&path).expect("unknown block kinds are skipped");
+    assert!(mmap_shared_cache(&path).is_err());
+    assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
+
+    // Preserve required kinds but append a new kind in canonical order.
+    let mut bytes = original;
+    let entry = table + 6 * 64;
+    bytes.splice(entry..entry, [0u8; 64]);
+    bytes[96..104].copy_from_slice(&7u64.to_le_bytes());
+    for i in 0..6 {
+        let pos = table + i * 64 + 8;
+        let offset = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) + 64;
+        bytes[pos..pos + 8].copy_from_slice(&offset.to_le_bytes());
+    }
+    bytes.resize(bytes.len().next_multiple_of(64), 0);
+    let size = bytes.len() as u64;
+    bytes[112..120].copy_from_slice(&size.to_le_bytes());
+    bytes[entry..entry + 4].copy_from_slice(&99u32.to_le_bytes());
+    bytes[entry + 8..entry + 16].copy_from_slice(&size.to_le_bytes());
+    resign(&mut bytes);
+    std::fs::write(&path, &bytes).unwrap();
+    let view = mmap_shared_cache(&path).unwrap();
     assert_eq!(view.unknown_block_kinds(), &[99]);
-    assert_eq!(view.gene_n_cells(), None);
-    assert!(view.gene_totals().is_some());
+    assert!(view.gene_n_cells().is_some());
+    assert!(view.to_owned_full(&path).is_err());
 }
 
 #[test]
@@ -1010,7 +978,7 @@ fn header_read_is_header_only() {
     let path = temp_file("header_only");
     write_tiny(&path);
     let header = read_shared_cache_header(&path).expect("header");
-    assert_eq!((header.version_major, header.version_minor), (1, 2));
+    assert_eq!((header.version_major, header.version_minor), (1, 0));
     assert_eq!((header.n_genes, header.n_cells, header.nnz), (3, 2, 4));
     assert_eq!(header.n_blocks, 3);
     assert_eq!(header.file_bytes, std::fs::metadata(&path).unwrap().len());
@@ -1097,7 +1065,7 @@ fn access_patterns_open_successfully() {
 #[test]
 fn golden_bytes_are_deterministic() {
     const GOLDEN_LEN: usize = 1936;
-    const GOLDEN_CRC64: u64 = 0x3995_12f4_092c_6dfb;
+    const GOLDEN_CRC64: u64 = 0xbba1_fe30_6894_8cf8;
 
     let write = |path: &std::path::Path| {
         let (genes, barcodes, col_ptr, row_idx, values) = tiny_input();

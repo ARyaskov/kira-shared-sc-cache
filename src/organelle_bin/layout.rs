@@ -12,9 +12,9 @@ pub(super) fn parse_header(
     if read_u16(header, 4) != VERSION_MAJOR {
         return Err(format_error(path, "unsupported major version"));
     }
-    // Minor versions are additive (CACHE_FILE.md §2): a newer minor only
-    // adds optional blocks, which the reader skips, so it is accepted.
-    let version_minor = read_u16(header, 6);
+    if read_u16(header, 6) != VERSION_MINOR {
+        return Err(format_error(path, "unsupported minor version"));
+    }
     if read_u32(header, 8) != ENDIAN_TAG {
         return Err(format_error(path, "invalid endian tag"));
     }
@@ -30,20 +30,11 @@ pub(super) fn parse_header(
 
     let n_blocks = read_u64(header, 96);
     let blocks_offset = read_u64(header, 104);
-    if version_minor < 2 && (n_blocks != 0 || blocks_offset != 0) {
+    if n_blocks < 3 || blocks_offset == 0 {
         return Err(format_error(
             path,
-            "format 1.0/1.1 requires n_blocks=0 and blocks_offset=0",
+            "KORG v1 requires a block table with all three statistics",
         ));
-    }
-    if (n_blocks == 0) != (blocks_offset == 0) {
-        return Err(format_error(
-            path,
-            "n_blocks and blocks_offset must be both zero or both non-zero",
-        ));
-    }
-    if version_minor == 0 && read_u64(header, 128) != 0 {
-        return Err(format_error(path, "v1.0 requires data_crc64=0"));
     }
 
     // Verify header_crc64 with that field zeroed.
@@ -58,13 +49,13 @@ pub(super) fn parse_header(
     // Section placement is verified against the canonical layout by the caller.
     Ok(SharedCacheHeader {
         version_major: VERSION_MAJOR,
-        version_minor,
+        version_minor: VERSION_MINOR,
         n_genes: read_u64(header, 16),
         n_cells: read_u64(header, 24),
         nnz: read_u64(header, 32),
         n_blocks,
         file_bytes: file_bytes as u64,
-        data_crc64: (version_minor >= 1).then(|| read_u64(header, 128)),
+        data_crc64: Some(read_u64(header, 128)),
     })
 }
 
@@ -82,7 +73,7 @@ pub(super) struct SectionLayout {
     pub(super) row_idx_bytes: usize,
     pub(super) values_u32_offset: usize,
     pub(super) values_u32_bytes: usize,
-    /// Offset of the block table, 0 when there are no blocks.
+    /// Offset of the mandatory block table.
     pub(super) blocks_table_offset: usize,
     /// Payload range of every block, in table order.
     pub(super) blocks: Vec<Range<usize>>,
@@ -112,27 +103,20 @@ pub(super) fn canonical_layout(
     let col_ptr_offset = next(barcodes_table_offset, barcodes_table_bytes)?;
     let row_idx_offset = next(col_ptr_offset, col_ptr_bytes)?;
     let values_u32_offset = next(row_idx_offset, row_idx_bytes)?;
-    let mut file_bytes = values_u32_offset
-        .checked_add(values_u32_bytes)
-        .ok_or_else(overflow)?;
-
-    let mut blocks_table_offset = 0;
+    let blocks_table_offset = next(values_u32_offset, values_u32_bytes)?;
     let mut blocks = Vec::with_capacity(block_sizes.len());
-    if !block_sizes.is_empty() {
-        blocks_table_offset = next(values_u32_offset, values_u32_bytes)?;
-        let table_bytes = block_sizes
-            .len()
-            .checked_mul(BLOCK_ENTRY_SIZE)
-            .ok_or_else(overflow)?;
-        let mut cursor = (blocks_table_offset, table_bytes);
-        for &size in block_sizes {
-            let start = next(cursor.0, cursor.1)?;
-            let end = start.checked_add(size).ok_or_else(overflow)?;
-            blocks.push(start..end);
-            cursor = (start, size);
-        }
-        file_bytes = cursor.0.checked_add(cursor.1).ok_or_else(overflow)?;
+    let table_bytes = block_sizes
+        .len()
+        .checked_mul(BLOCK_ENTRY_SIZE)
+        .ok_or_else(overflow)?;
+    let mut cursor = (blocks_table_offset, table_bytes);
+    for &size in block_sizes {
+        let start = next(cursor.0, cursor.1)?;
+        let end = start.checked_add(size).ok_or_else(overflow)?;
+        blocks.push(start..end);
+        cursor = (start, size);
     }
+    let file_bytes = cursor.0.checked_add(cursor.1).ok_or_else(overflow)?;
 
     Ok(SectionLayout {
         genes_table_offset,

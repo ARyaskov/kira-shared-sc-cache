@@ -35,12 +35,7 @@ use crate::string_table::{StringTableView, encode_string_table, parse_string_tab
 const HEADER_SIZE: usize = 256;
 const MAGIC: &[u8; 4] = b"KORG";
 const VERSION_MAJOR: u16 = 1;
-/// Format minor version written by this crate.
-///
-/// - 1.0: base layout, no payload checksum (read as legacy)
-/// - 1.1: mandatory `data_crc64`
-/// - 1.2: optional block table (feature identity, provenance, ...)
-const VERSION_MINOR: u16 = 2;
+const VERSION_MINOR: u16 = 0;
 const ENDIAN_TAG: u32 = 0x1234_5678;
 
 const WRITE_BUF: usize = 1 << 20;
@@ -95,7 +90,6 @@ pub struct SharedCacheMmap {
     genes_table: Range<usize>,
     barcodes_table: Range<usize>,
     data_crc64: Option<u64>,
-    version_minor: u16,
     unknown_block_kinds: Vec<u32>,
     col_ptr_range: Range<usize>,
     row_idx_range: Range<usize>,
@@ -109,7 +103,7 @@ pub struct SharedCacheMmap {
     layers: Vec<(LayerMeta, Range<usize>)>,
 }
 
-/// Checks actually completed on this mapping. Legacy files have no payload checksum.
+/// Checks actually completed on this mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidationStatus {
     /// The stored payload checksum was present and matched.
@@ -178,7 +172,7 @@ impl SharedCacheMmap {
         (col_ptr[cell + 1] - col_ptr[cell]) as usize
     }
 
-    /// Library size (sum of counts over all rows) per cell, if recorded.
+    /// Library size (sum of counts over all rows) per cell.
     /// Only verified when `validation_status().content_verified` is true.
     pub fn cell_libsize(&self) -> Option<&[u64]> {
         // SAFETY: see `col_ptr`; block payloads are 64-byte aligned.
@@ -187,7 +181,7 @@ impl SharedCacheMmap {
             .map(|r| unsafe { section_slice::<u64>(&self.mmap, r) })
     }
 
-    /// Total counts per gene, if recorded. Check `validation_status()` before use.
+    /// Total counts per gene, in the required statistics. Check `validation_status()` before use.
     pub fn gene_totals(&self) -> Option<&[u64]> {
         // SAFETY: see `cell_libsize`.
         self.gene_totals_range
@@ -195,7 +189,7 @@ impl SharedCacheMmap {
             .map(|r| unsafe { section_slice::<u64>(&self.mmap, r) })
     }
 
-    /// Number of cells expressing each gene, if recorded. Check `validation_status()`.
+    /// Number of cells expressing each gene, in the required statistics. Check `validation_status()`.
     pub fn gene_n_cells(&self) -> Option<&[u32]> {
         // SAFETY: see `cell_libsize`.
         self.gene_n_cells_range
@@ -223,19 +217,18 @@ impl SharedCacheMmap {
         })
     }
 
-    /// Recorded payload CRC. Check `validation_status()` for verification. `None` for legacy format 1.0 files, which carry no payload
-    /// checksum.
+    /// The v1 checksum is always present. Check `validation_status()` for verification.
     pub fn data_crc64(&self) -> Option<u64> {
         self.data_crc64
     }
 
     /// On-disk format version `(major, minor)`.
     pub fn format_version(&self) -> (u16, u16) {
-        (VERSION_MAJOR, self.version_minor)
+        (VERSION_MAJOR, VERSION_MINOR)
     }
 
     /// Kinds of blocks present in the file that this crate version does not
-    /// understand (written by a newer minor version). They were skipped;
+    /// understand. They were skipped;
     /// upgrade the crate to use them. Empty in the common case.
     pub fn unknown_block_kinds(&self) -> &[u32] {
         &self.unknown_block_kinds
@@ -329,11 +322,11 @@ pub struct SharedCacheHeader {
     pub n_cells: u64,
     /// Number of structural non-zeros.
     pub nnz: u64,
-    /// Number of optional blocks (0 for formats before 1.2).
+    /// Number of blocks, including the three mandatory statistics blocks.
     pub n_blocks: u64,
     /// Total file size recorded in the header (equal to the actual size).
     pub file_bytes: u64,
-    /// Payload checksum recorded in the header; `None` for format 1.0.
+    /// Payload checksum recorded in the header.
     /// Not verified here, see [`mmap_shared_cache`].
     pub data_crc64: Option<u64>,
 }
@@ -410,7 +403,7 @@ pub enum AccessPattern {
 pub struct SharedCacheOpenOptions {
     /// `madvise` hint applied once validation has finished.
     pub access: AccessPattern,
-    /// Verify `data_crc64` over the whole payload (formats 1.1+).
+    /// Verify `data_crc64` over the whole payload.
     pub verify_checksum: bool,
     /// Scan the CSC arrays (monotone `col_ptr`, sorted in-bounds `row_idx`,
     /// no explicit zeros), check barcode / feature-ID uniqueness, compare
@@ -536,20 +529,4 @@ pub(crate) fn format_error(path: &Path, message: &str) -> SharedCacheError {
 /// File length as `usize`, failing on hosts that cannot address it.
 fn file_len(path: &Path, len: u64) -> Result<usize, SharedCacheError> {
     to_usize(len, "file length").map_err(|m| format_error(path, &m))
-}
-
-#[cfg(test)]
-mod allocation_tests {
-    use super::*;
-    #[test]
-    fn legacy_scan_checks_entries_without_allocating_totals() {
-        let stats = scan_csc::<false>(Path::new("matrix"), &[0, 1], &[0], &[1], 50_000, 1).unwrap();
-        assert_eq!(
-            stats.cell_libsize.capacity()
-                + stats.gene_totals.capacity()
-                + stats.gene_n_cells.capacity(),
-            0
-        );
-        assert!(scan_csc::<false>(Path::new("matrix"), &[0, 1], &[0], &[0], 1, 1).is_err());
-    }
 }

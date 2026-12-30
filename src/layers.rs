@@ -1,11 +1,11 @@
 //! Scientific validation of named layers and conversion from independent CSC.
 //!
-//! KORG 1.2 stores layers on the base matrix's sparse support. A layer from
+//! KORG v1 stores layers on the base matrix's sparse support. A layer from
 //! an external format can instead have its own coordinates. Use [`CscLayer`]
 //! to hold its own CSC arrays, then project with [`CscLayer::align_to`] when
 //! both axes have been aligned and every nonzero fits. If projection fails,
 //! the independent arrays remain available to a format that supports them,
-//! such as AnnData. KORG 1.2 cannot serialize those extra coordinates.
+//! such as AnnData. KORG v1 cannot serialize those extra coordinates.
 //!
 //! Use [`validate_layer_profile`] when reporting or exporting named RNA
 //! velocity or ambient-corrected layers. A partition check is appropriate

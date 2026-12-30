@@ -39,7 +39,7 @@ impl ExprCacheMode {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 #[repr(u32)]
 pub enum ExprTransformKind {
-    /// Not recorded (legacy files, or producer did not say).
+    /// The producer did not record a transform.
     #[default]
     Unknown = 0,
     /// Nonnegative observed integer counts, possibly summed over cells.
@@ -117,7 +117,7 @@ pub struct ExprTransform {
 }
 
 impl ExprTransform {
-    /// Transform not recorded (what legacy files report).
+    /// Transform not recorded.
     pub const UNKNOWN: Self = Self {
         kind: ExprTransformKind::Unknown,
         scale_factor: 0.0,

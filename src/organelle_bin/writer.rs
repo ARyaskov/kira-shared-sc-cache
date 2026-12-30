@@ -8,7 +8,7 @@ struct PendingBlock<'a> {
     payload: Cow<'a, [u8]>,
 }
 
-/// Assemble the optional blocks in canonical (ascending kind) order.
+/// Assemble the statistics and optional blocks in canonical (ascending kind) order.
 fn build_blocks<'a>(
     path: &Path,
     input: &SharedCacheWriteInput<'a>,
@@ -128,7 +128,7 @@ pub fn write_shared_cache(
     }
 
     let nnz = input.values_u32.len();
-    let stats = scan_csc::<true>(
+    let stats = scan_csc(
         path,
         input.col_ptr,
         input.row_idx,
@@ -215,11 +215,9 @@ fn write_cache_file(
         (layout.row_idx_offset, le_bytes(input.row_idx)),
         (layout.values_u32_offset, le_bytes(input.values_u32)),
     ];
-    if !blocks.is_empty() {
-        sections.push((layout.blocks_table_offset, &block_table));
-        for (b, r) in blocks.iter().zip(&layout.blocks) {
-            sections.push((r.start, &b.payload));
-        }
+    sections.push((layout.blocks_table_offset, &block_table));
+    for (b, r) in blocks.iter().zip(&layout.blocks) {
+        sections.push((r.start, &b.payload));
     }
     for (offset, bytes) in sections {
         debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);

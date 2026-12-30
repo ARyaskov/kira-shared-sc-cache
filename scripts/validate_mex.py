@@ -121,8 +121,8 @@ def strings(data, offset, length):
 def verify_cache(path, matrix, names):
     data = path.read_bytes()
     magic, major, minor = struct.unpack_from("<4sHH", data)
-    if magic != b"KORG" or (major, minor) != (1, 2):
-        raise ValueError("expected KORG 1.2")
+    if magic != b"KORG" or (major, minor) != (1, 0):
+        raise ValueError("expected KORG v1")
     genes, cells, nnz, gs, gl, bs, bl, ps, rs, vs, n_blocks, table, size = (
         struct.unpack_from("<13Q", data, 16)
     )
@@ -185,7 +185,7 @@ def verify_expression(path, matrix, names, with_scanpy):
     version, genes, cells, mode, transform, base, scale, pseudocount = struct.unpack_from(
         "<6I2f", data, 8
     )
-    exact((2, 3, 3, 1, 10000, 1), (version, mode, transform, base, scale, pseudocount),
+    exact((1, 3, 3, 1, 10000, 1), (version, mode, transform, base, scale, pseudocount),
           "expression metadata")
     start, length, gs, gl, bs, bl = struct.unpack_from("<6Q", data, 40)
     values = np.frombuffer(memoryview(data)[start:start + length], "<f4").reshape(genes, cells)

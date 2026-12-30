@@ -65,27 +65,24 @@ pub fn mmap_shared_cache_with(
         &[],
     )?;
     let mut entries: Vec<BlockEntry> = Vec::new();
-    if n_blocks > 0 {
-        let expected_table_offset = aligned_end(base.values_u32_offset, base.values_u32_bytes)
-            .ok_or_else(|| format_error(path, "section layout overflows usize"))?;
-        if blocks_offset != expected_table_offset {
-            return Err(format_error(
-                path,
-                &format!(
-                    "blocks_offset {blocks_offset} violates canonical layout (expected {expected_table_offset})"
-                ),
-            ));
-        }
-        let table_bytes = n_blocks
-            .checked_mul(BLOCK_ENTRY_SIZE)
-            .ok_or_else(|| format_error(path, "block table size overflows usize"))?;
-        let table_range = range(path, &mmap, blocks_offset, table_bytes, "block table")?;
-        entries
-            .try_reserve_exact(n_blocks)
-            .map_err(|_| format_error(path, "cannot reserve block table"))?;
-        for entry in mmap[table_range].as_chunks::<BLOCK_ENTRY_SIZE>().0 {
-            entries.push(BlockEntry::decode(entry).map_err(|m| format_error(path, &m))?);
-        }
+    let expected_table_offset = base.blocks_table_offset;
+    if blocks_offset != expected_table_offset {
+        return Err(format_error(
+            path,
+            &format!(
+                "blocks_offset {blocks_offset} violates canonical layout (expected {expected_table_offset})"
+            ),
+        ));
+    }
+    let table_bytes = n_blocks
+        .checked_mul(BLOCK_ENTRY_SIZE)
+        .ok_or_else(|| format_error(path, "block table size overflows usize"))?;
+    let table_range = range(path, &mmap, blocks_offset, table_bytes, "block table")?;
+    entries
+        .try_reserve_exact(n_blocks)
+        .map_err(|_| format_error(path, "cannot reserve block table"))?;
+    for entry in mmap[table_range].as_chunks::<BLOCK_ENTRY_SIZE>().0 {
+        entries.push(BlockEntry::decode(entry).map_err(|m| format_error(path, &m))?);
     }
     let block_sizes = entries
         .iter()
@@ -137,8 +134,6 @@ pub fn mmap_shared_cache_with(
         ));
     }
 
-    // Format 1.1+ carries a payload checksum; 1.0 files are accepted as
-    // legacy without one (validate_header requires data_crc64 == 0 there).
     let data_crc64 = parsed.data_crc64;
     let (genes_table, barcodes_table, col_ptr_range, row_idx_range, values_u32_range, blocks) =
         crate::crc64::checked_payload(
@@ -196,21 +191,7 @@ pub fn mmap_shared_cache_with(
                 let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
                 let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
                 let stats = if options.validate_content {
-                    let needs_stats = entries.iter().any(|e| {
-                        matches!(
-                            BlockKind::from_u32(e.kind),
-                            Some(
-                                BlockKind::CellLibsize
-                                    | BlockKind::GeneTotals
-                                    | BlockKind::GeneNCells
-                            )
-                        )
-                    });
-                    Some(if needs_stats {
-                        scan_csc::<true>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
-                    } else {
-                        scan_csc::<false>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
-                    })
+                    Some(scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?)
                 } else {
                     None
                 };
@@ -247,7 +228,7 @@ pub fn mmap_shared_cache_with(
 
     Ok(SharedCacheMmap {
         validation: ValidationStatus {
-            checksum_verified: data_crc64.is_some() && options.verify_checksum,
+            checksum_verified: options.verify_checksum,
             content_verified: options.validate_content,
         },
         mmap,
@@ -257,7 +238,6 @@ pub fn mmap_shared_cache_with(
         genes_table,
         barcodes_table,
         data_crc64,
-        version_minor: parsed.version_minor,
         unknown_block_kinds: blocks.unknown_block_kinds,
         col_ptr_range,
         row_idx_range,
@@ -321,7 +301,7 @@ fn decode_blocks(
         }
         prev = Some((entry.kind, entry.name.as_str()));
 
-        // A kind added by a newer minor version: layout and checksum already
+        // An unknown extension: the layout and checksum already
         // covered it, its meaning is unknown, so skip it and report it.
         let Some(kind) = kind else {
             out.unknown_block_kinds.push(entry.kind);
@@ -425,6 +405,15 @@ fn decode_blocks(
                 ));
             }
         }
+    }
+    if out.cell_libsize_range.is_none()
+        || out.gene_totals_range.is_none()
+        || out.gene_n_cells_range.is_none()
+    {
+        return Err(format_error(
+            path,
+            "KORG v1 requires CellLibsize, GeneTotals and GeneNCells",
+        ));
     }
     Ok(out)
 }

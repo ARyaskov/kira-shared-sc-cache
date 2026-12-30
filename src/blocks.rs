@@ -1,4 +1,4 @@
-//! Optional blocks of the `kira-organelle.bin` format (1.2+).
+//! Statistics and optional blocks of the `kira-organelle.bin` v1 format.
 //!
 //! A block table of fixed 64-byte entries follows `values_u32`; block
 //! payloads follow the table in table order, each on a 64-byte boundary.
@@ -18,7 +18,7 @@ pub(crate) const BLOCK_ENTRY_SIZE: usize = 64;
 /// Maximum UTF-8 length of a block name.
 pub(crate) const BLOCK_NAME_MAX: usize = 32;
 
-/// Kinds of optional blocks. The numeric value is stored on disk.
+/// Block kinds. The numeric value is stored on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u32)]
 pub enum BlockKind {

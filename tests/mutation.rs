@@ -157,30 +157,12 @@ fn generated_csc_keeps_counts_and_labelled_axes() {
 }
 
 #[test]
-fn dense_expression_versions_preserve_values() {
+fn dense_expression_types_preserve_values() {
     let path = TempPath::file("kira_mutation", "expr");
     for genes in 1..=3_usize {
         for samples in 1..=4_usize {
             let values: Vec<_> = (0..genes * samples).map(|i| i as f32 * 0.25).collect();
             let counts: Vec<_> = (0..genes * samples).map(|i| (1 << 24) + i as u64).collect();
-
-            let mut legacy = b"KIRAMTX\0".to_vec();
-            for field in [1, genes as u32, samples as u32, 1] {
-                legacy.extend(field.to_le_bytes());
-            }
-            legacy.extend(values.iter().flat_map(|v| v.to_le_bytes()));
-            fs::write(&*path, &legacy).unwrap();
-            let view = mmap_expr_bin(&path).unwrap();
-            assert_eq!(
-                (view.version(), view.genes(), view.samples()),
-                (1, genes, samples)
-            );
-            assert_eq!(view.values(), values);
-            drop(view);
-            fs::write(&*path, mutated(&legacy, 8)).unwrap();
-            assert!(mmap_expr_bin(&path).is_err());
-            fs::write(&*path, &legacy[..legacy.len() - 1]).unwrap();
-            assert!(mmap_expr_bin(&path).is_err());
 
             let float_input = ExprBinWriteInput {
                 genes,
@@ -191,11 +173,11 @@ fn dense_expression_versions_preserve_values() {
                 ..Default::default()
             };
             write_expr_bin_with_metadata(&path, &float_input).unwrap();
-            let v2 = fs::read(&*path).unwrap();
+            let float_bytes = fs::read(&*path).unwrap();
             write_expr_bin_with_metadata(&path, &float_input).unwrap();
-            assert_eq!(fs::read(&*path).unwrap(), v2);
+            assert_eq!(fs::read(&*path).unwrap(), float_bytes);
             assert_eq!(mmap_expr_bin(&path).unwrap().values(), values);
-            reject_mutations(&path, &v2, 128, |p| mmap_expr_bin(p).is_ok());
+            reject_mutations(&path, &float_bytes, 128, |p| mmap_expr_bin(p).is_ok());
 
             let count_input = ExprCountsWriteInput {
                 genes,
@@ -205,18 +187,18 @@ fn dense_expression_versions_preserve_values() {
                 ..Default::default()
             };
             write_expr_counts(&path, &count_input).unwrap();
-            let v3 = fs::read(&*path).unwrap();
+            let count_bytes = fs::read(&*path).unwrap();
             write_expr_counts(&path, &count_input).unwrap();
-            assert_eq!(fs::read(&*path).unwrap(), v3);
+            assert_eq!(fs::read(&*path).unwrap(), count_bytes);
             assert_eq!(mmap_expr_counts(&path).unwrap().values(), counts);
-            reject_mutations(&path, &v3, 128, |p| mmap_expr_counts(p).is_ok());
-            fs::write(&*path, &v3).unwrap();
+            reject_mutations(&path, &count_bytes, 128, |p| mmap_expr_counts(p).is_ok());
+            fs::write(&*path, &count_bytes).unwrap();
             let invalid = ExprCountsWriteInput {
                 values: &[],
                 ..count_input
             };
             assert!(write_expr_counts(&path, &invalid).is_err());
-            assert_eq!(fs::read(&*path).unwrap(), v3);
+            assert_eq!(fs::read(&*path).unwrap(), count_bytes);
         }
     }
 }

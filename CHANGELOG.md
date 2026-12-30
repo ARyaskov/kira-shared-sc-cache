@@ -11,10 +11,9 @@ Nothing yet.
 
 ## [0.3.0] - 2026-10-01
 
-Breaking release: both on-disk formats and the public API changed. Existing
-`kira-organelle.bin` files (formats 1.0 and 1.1) and `expr.bin` files
-(version 1) remain readable, but should be regenerated to gain checksums,
-metadata and statistics.
+The supported disk layouts are KORG v1 (1.0) and dense expression v1.
+Rebuild caches from source data when upgrading. Earlier layouts are
+incompatible even where their version fields coincide.
 
 Migration from 0.2.x: replace field access on `SharedCacheMmap` /
 `ExprBinMmap` with the accessor methods, call `.to_vec()` where owned
@@ -23,16 +22,15 @@ Migration from 0.2.x: replace field access on `SharedCacheMmap` /
 
 ### Added
 
-- `kira-organelle.bin` format 1.1: mandatory payload checksum `data_crc64`
-  (CRC-64/ECMA-182 over everything after the header).
-- `kira-organelle.bin` format 1.2: optional block table with
+- KORG v1 includes a mandatory payload checksum and a block table with
+  required statistics and optional metadata including
   `FeatureIds` (unique stable IDs), `FeatureTypes` (10x feature type),
   `Provenance` (producer, sample, species, genome build, chemistry,
   raw/filtered state, source file hashes), always-written and verified
   `CellLibsize` / `GeneTotals` / `GeneNCells` statistics, and named `Layer`
   blocks (`u32` or `f32`, parallel to `row_idx`, e.g. `spliced`,
   `unspliced`, `ambient_corrected`).
-- `expr.bin` version 2: transform descriptor (kind, log base, scale factor,
+- `expr.bin` v1 supports f32 values and exact u64 counts, a transform descriptor (kind, log base, scale factor,
   pseudocount), optional gene and sample name tables, header and payload
   checksums, finite-value guarantee; `ExprBinWriteInput`,
   `write_expr_bin_with_metadata`, `ExprTransform` presets.
@@ -48,8 +46,8 @@ Migration from 0.2.x: replace field access on `SharedCacheMmap` /
 
 ### Changed
 
-- Minor format versions are additive: readers accept any `1.x` file and
-  skip unknown block kinds (`unknown_block_kinds()`).
+- Both readers reject unsupported versions. KORG reports unknown extension
+  blocks through `unknown_block_kinds()`.
 - Canonical section layout is enforced on read; overlapping, reordered or
   gapped sections are rejected.
 - Explicit zeros in `values_u32` and duplicate barcodes are rejected on

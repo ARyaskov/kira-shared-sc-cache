@@ -17,25 +17,14 @@ Goals:
 ## 2. Compatibility
 
 - Endianness: little-endian for all numeric fields
-- Float storage: none in v1 (raw counts only)
-- Versioning: `version_major.version_minor`, current format version is **1.2**
+- KORG v1: `version_major = 1`, `version_minor = 0`, 256-byte header
+- Dense expression v1: `version = 1`, 128-byte header (see §6)
 - Section alignment: 64 bytes
 
-Readers MUST reject an unsupported major version. Minor versions are
-additive: a newer minor only adds optional block kinds, so a reader MUST
-accept any minor version of a major it implements and skip block kinds it
-does not know (reporting them to the caller). Semantic changes to existing
-sections require a new major version.
-
-| Version | Change |
-| --- | --- |
-| 1.0 | initial layout; `data_crc64` is 0 and the payload is not checksummed |
-| 1.1 | `data_crc64` is mandatory and verified on read (see §4) |
-| 1.2 | optional block table after `values_u32` (see §5) |
-
-A 1.2 reader accepts 1.0 files as legacy input without payload verification,
-1.1 files without blocks, and 1.x files with unknown blocks skipped; writers
-MUST emit the newest minor they implement.
+These are the only supported layouts. Readers reject other version fields.
+Rebuild incompatible caches from the original inputs. A matching version
+alone does not establish a valid layout. Both header and payload checksums
+are mandatory, including when their calculated value is zero.
 
 ### Atomic writes
 
@@ -66,15 +55,15 @@ The file is composed of:
    - barcodes MUST be unique (they are the per-cell join key)
    - gene names are display names and MAY repeat (10x references contain
      duplicated symbols); use the `FeatureIds` block for unique keys
-5. Block table and block payloads (format 1.2+, may be absent; see §5)
+5. Block table and block payloads (required, see §5)
 
 All header offsets are absolute from file start.
 
 The section placement is normative. Each section starts at the end of the
 previous section rounded up to the next multiple of 64 bytes, in the order
 listed above, starting from `header_size`; `file_bytes` equals the end of
-`values_u32`. Padding bytes are zero. Readers MUST recompute this layout from
-`n_cells`, `nnz`, `genes_table_bytes` and `barcodes_table_bytes` and reject a
+the last block payload. Padding bytes are zero. Readers MUST recompute this layout from
+`n_cells`, `nnz`, the string table lengths and the block sizes and reject a
 file whose header offsets differ (overlapping, reordered or gapped sections).
 
 A zero-length section (for example `row_idx` and `values_u32` when
@@ -108,7 +97,7 @@ Conceptual C layout:
 struct OrganelleHeaderV1 {
   u8  magic[4];          // "KORG"
   u16 version_major;     // 1
-  u16 version_minor;     // 2 (0 = legacy, no payload checksum)
+  u16 version_minor;     // 0
   u32 endian_tag;        // 0x12345678 (LE)
   u32 header_size;       // 256
 
@@ -125,8 +114,8 @@ struct OrganelleHeaderV1 {
   u64 row_idx_offset;
   u64 values_u32_offset;
 
-  u64 n_blocks;          // number of block table entries (0 = no table)
-  u64 blocks_offset;     // absolute offset of the block table, 0 iff n_blocks == 0
+  u64 n_blocks;          // number of block table entries (at least 3)
+  u64 blocks_offset;     // absolute offset of the block table
 
   u64 file_bytes;
   u64 header_crc64;      // CRC-64/ECMA-182 of the 256-byte header with this field zeroed
@@ -145,19 +134,18 @@ ASCII string `123456789` is `0x6C40DF5F0B497347`.
 - `header_crc64` covers the 256-byte header with bytes `[120, 128)` set to
   zero. It is computed after `data_crc64` has been filled in.
 - `data_crc64` covers every byte from `header_size` to `file_bytes`, i.e. all
-  sections in canonical order together with their zero padding. Readers of
-  format 1.1 MUST verify it before trusting any section; a mismatch indicates a
+  sections in canonical order together with their zero padding. Strict readers MUST verify it before trusting any section; a mismatch indicates a
   torn write or on-disk corruption and the file MUST be rejected.
 
-## 5. Optional blocks (format 1.2+)
+## 5. Blocks
 
-Blocks carry metadata that the base layout cannot express. They are optional
-for producers; a reader MUST treat an absent block as "not recorded", never as
-a default value.
+A reader MUST require each of the three statistics blocks exactly once,
+including for empty matrices and trusted opens. Other blocks are optional.
+Missing metadata means the producer did not record it.
 
 ### 5.1 Block table
 
-When `n_blocks > 0`, `blocks_offset` is the end of `values_u32` rounded up to
+`blocks_offset` is the end of `values_u32` rounded up to
 64 bytes and the table holds `n_blocks` entries of 64 bytes each:
 
 ```c
@@ -178,7 +166,7 @@ the base sections. `data_crc64` covers the table and every payload.
 
 Entries MUST be sorted by ascending `kind`; a kind MAY appear at most once,
 except `Layer`, whose entries MUST be sorted by strictly ascending `name`.
-Readers MUST skip unknown kinds (they belong to a newer minor version) after
+Readers MUST skip unknown extension kinds after
 verifying their placement and checksum like any other block; unknown kinds
 MAY repeat only with strictly ascending `name`, like `Layer`.
 
@@ -248,31 +236,31 @@ Only require `spliced + unspliced + ambiguous == values_u32` when the
 producer defines a partition of the same raw matrix. Use
 `layers::validate_layer_profile` for this opt-in check. Independent CSC
 layers can be aligned with `CscLayer::align_to` after matching both axes.
-A nonzero outside the base support is unrepresentable in 1.2 and must not
+A nonzero outside the base support is unrepresentable in KORG v1 and must not
 be silently discarded. Named layers require 1 to 32 UTF-8 bytes without NUL.
 
 ## 6. `expr.bin` (dense expression cache)
 
-`expr.bin` stores a dense, row-major `genes x samples` `f32` matrix that a
-pipeline has already prepared (per-sample, per-cluster or per-cell
-aggregates) in version **2**. Version **3** stores exact integer counts
-(see §6.3). Version 1 files are read as legacy.
+`expr.bin` v1 stores a dense, row-major `genes x samples` matrix.
+The type flag selects either `f32` or exact `u64` raw counts. Both types
+use this same header. A reader MUST reject a mismatched type even if the
+matrix is empty.
 
-### 6.1 Header v2 (128 bytes)
+### 6.1 Header v1 (128 bytes)
 
 ```c
-struct ExprHeaderV2 {
+struct ExprHeaderV1 {
   u8  magic[8];             // "KIRAMTX\0"
-  u32 version;              // 2
+  u32 version;              // 1
   u32 genes;                // rows
   u32 samples;              // columns
-  u32 flags;                // low byte = mode: 0 unknown, 1 sample, 2 cluster, 3 cell; bit 8 = row IDs
+  u32 flags;                // low byte = mode: 0 unknown, 1 sample, 2 cluster, 3 cell; bit 8 = row IDs, bit 9 = u64 counts
   u32 transform_kind;       // 0 unknown, 1 raw counts, 2 size-factor normalized, 3 log normalized, 4 scaled, 5 estimates
   u32 log_base;             // 0 none, 1 natural, 2 log2, 10 log10
   f32 scale_factor;         // target column sum (1e4 = CP10K, 1e6 = CPM); 0 = unspecified / n.a.
   f32 pseudocount;          // added before the log (1 for log1p); 0 = n.a.
   u64 values_offset;        // 128
-  u64 values_bytes;         // genes * samples * 4
+  u64 values_bytes;         // genes * samples * (8 if bit 9 is set, otherwise 4)
   u64 gene_names_offset;    // 0 if absent
   u64 gene_names_bytes;     // 0 if absent
   u64 sample_names_offset;  // 0 if absent
@@ -308,20 +296,12 @@ across files whose descriptors differ.
 Writers replace the file atomically (temporary sibling + rename), as for
 `kira-organelle.bin`.
 
-### 6.2 Legacy version 1
+### 6.2 Count semantics
 
-```c
-struct ExprHeaderV1 {
-  u8  magic[8];   // "KIRAMTX\0"
-  u32 version;    // 1
-  u32 genes;
-  u32 samples;
-  u32 flags;      // low byte = mode
-};
-```
-
-Values follow immediately at offset 24. No checksum, no transform descriptor
-(reported as unknown), no names.
+All unused flag bits must be zero. Bit 9 requires the raw counts transform.
+See [Dense expression counts](EXPR_COUNTS.md) for representation and range
+checks. For Scanpy use an explicit target sum of 10,000 followed by natural
+log1p to match the LOG1P_CP10K preset.
 
 ## Reproducible sources
 
@@ -333,10 +313,3 @@ Use the optional provenance keys `count_method`, `count_unit`,
 `annotation_release`, `kref_assembly_id`, `kref_annotation_id` and
 `filter_parameters` for the counting protocol, units, release, reference
 identities and exact filters. Preserve unfamiliar metadata on transfer.
-
-### 6.3 Count semantics
-
-See [Dense expression counts](EXPR_COUNTS.md) for the exact integer variant,
-the estimated-count descriptor and validation rules. Version 1 inputs with
-non-finite values are rejected. For Scanpy use an explicit target sum of
-10,000 followed by natural log1p to match the LOG1P_CP10K preset.

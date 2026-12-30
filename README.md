@@ -2,6 +2,10 @@
 
 Shared deterministic binary cache for Kira single-cell pipelines.
 
+This release reads and writes only KORG v1 (1.0) and dense expression v1.
+Rebuild any existing caches from source data, even if their version fields
+also say v1. The KORG block table and 128-byte expression header are required.
+
 `kira-shared-sc-cache` is the single source of truth for reading/writing two pipeline cache formats:
 
 - `kira-organelle.bin` (shared CSC cache with genes/barcodes + sparse arrays)
@@ -198,8 +202,7 @@ fn read_cache(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let feature_types = cache.feature_types();
     let provenance = cache.provenance();
 
-    // Summary statistics, verified against the matrix on open
-    // (None for files written before format 1.2).
+    // Mandatory summary statistics, verified during strict opens.
     let libsize = cache.cell_libsize();
     let gene_totals = cache.gene_totals();
     let gene_n_cells = cache.gene_n_cells();
@@ -253,10 +256,10 @@ header and are the right tools for a quick existence or dimension check.
 
 ## `expr.bin`
 
-Dense row-major `genes x samples` `f32` matrix (format v2). The file records
+Dense row-major `genes x samples` `f32` matrix (format v1). The file records
 which transformation produced the values, so a consumer can refuse to
 log-normalize twice or to mix CPM with CP10K. For integer pseudobulk use
-[the exact u64 API](EXPR_COUNTS.md) (format v3). A caller with stable row
+[the exact u64 API](EXPR_COUNTS.md) (the same v1 header with bit 9 set). A caller with stable row
 IDs can use `expr_bin::write_expr_bin_with_ids` even for repeated symbols.
 
 ### Write
@@ -313,7 +316,7 @@ fn read_expr(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if expr.transform().kind == ExprTransformKind::LogNormalized {
         // values are already log-normalized
     }
-    let names = (expr.gene_names(), expr.sample_names()); // None for legacy files
+    let names = (expr.gene_names(), expr.sample_names()); // None for unnamed axes
 
     let _ = (genes, samples, mode, first, names, expr.values());
     Ok(())

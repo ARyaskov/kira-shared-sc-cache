@@ -12,7 +12,7 @@ pub(super) struct CscStats {
 ///
 /// Canonical CSC stores only structural non-zeros: an explicit zero would
 /// inflate per-cell "detected genes" derived from `col_ptr` deltas.
-pub(super) fn scan_csc<const STATS: bool>(
+pub(super) fn scan_csc(
     path: &Path,
     col_ptr: &[u64],
     row_idx: &[u32],
@@ -38,9 +38,9 @@ pub(super) fn scan_csc<const STATS: bool>(
 
     let n_cells = col_ptr.len() - 1;
     let mut stats = CscStats {
-        cell_libsize: Vec::with_capacity(if STATS { n_cells } else { 0 }),
-        gene_totals: vec![0u64; if STATS { n_genes } else { 0 }],
-        gene_n_cells: vec![0u32; if STATS { n_genes } else { 0 }],
+        cell_libsize: Vec::with_capacity(n_cells),
+        gene_totals: vec![0u64; n_genes],
+        gene_n_cells: vec![0u32; n_genes],
     };
 
     for obs in 0..n_cells {
@@ -76,15 +76,11 @@ pub(super) fn scan_csc<const STATS: bool>(
                 ));
             }
             prev = Some(row);
-            if STATS {
-                libsize += u64::from(value);
-                stats.gene_totals[row as usize] += u64::from(value);
-                stats.gene_n_cells[row as usize] += 1;
-            }
+            libsize += u64::from(value);
+            stats.gene_totals[row as usize] += u64::from(value);
+            stats.gene_n_cells[row as usize] += 1;
         }
-        if STATS {
-            stats.cell_libsize.push(libsize);
-        }
+        stats.cell_libsize.push(libsize);
     }
 
     Ok(stats)

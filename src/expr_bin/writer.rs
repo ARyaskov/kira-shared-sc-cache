@@ -32,7 +32,7 @@ pub fn write_expr_bin_with_mode(
     )
 }
 
-/// Validate `input` and write it atomically to `path` as format version 2.
+/// Validate `input` and write it atomically to `path` as format version 1.
 pub fn write_expr_bin_with_metadata(
     path: &Path,
     input: &ExprBinWriteInput<'_>,
@@ -75,10 +75,10 @@ impl<'a> DenseValues<'a> {
         }
     }
 
-    fn version(self) -> u32 {
+    fn value_type(self) -> ValueType {
         match self {
-            Self::Float(_) => VERSION,
-            Self::Counts(_) => counts::VERSION,
+            Self::Float(_) => ValueType::F32,
+            Self::Counts(_) => ValueType::U64,
         }
     }
 
@@ -99,10 +99,6 @@ pub(super) struct DenseInput<'a> {
     pub(super) transform: ExprTransform,
     pub(super) gene_names: Option<&'a [String]>,
     pub(super) sample_names: Option<&'a [String]>,
-}
-
-pub(super) fn value_width(version: u32) -> usize {
-    if version == counts::VERSION { 8 } else { 4 }
 }
 
 pub(super) fn write_dense(path: &Path, input: DenseInput<'_>) -> Result<(), ExprBinError> {
@@ -163,7 +159,7 @@ pub(super) fn write_dense(path: &Path, input: DenseInput<'_>) -> Result<(), Expr
     let layout = canonical_layout(
         path,
         input.values.len(),
-        value_width(input.values.version()),
+        input.values.value_type().width(),
         gene_names.as_ref().map(Vec::len),
         sample_names.as_ref().map(Vec::len),
         ids.as_ref().map(Vec::len),
@@ -211,7 +207,7 @@ fn write_file(
     let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
     let mut hasher = Crc64Ecma::new();
 
-    let mut sections: Vec<(usize, &[u8])> = vec![(HEADER_LEN_V2, input.values.bytes())];
+    let mut sections: Vec<(usize, &[u8])> = vec![(HEADER_LEN, input.values.bytes())];
     if let Some(table) = gene_names {
         sections.push((layout.gene_names_offset, table));
     }
@@ -221,7 +217,7 @@ fn write_file(
     if let Some(table) = ids {
         sections.push((layout.feature_ids_offset, table));
     }
-    let mut cursor = HEADER_LEN_V2;
+    let mut cursor = HEADER_LEN;
     for (offset, bytes) in sections {
         debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
         hasher.update(&ZERO_PAD[..offset - cursor]);
@@ -232,15 +228,17 @@ fn write_file(
     debug_assert_eq!(cursor, layout.file_bytes);
     let data_crc64 = hasher.finalize();
 
-    let mut header = [0u8; HEADER_LEN_V2];
+    let mut header = [0u8; HEADER_LEN];
     header[..8].copy_from_slice(MAGIC);
-    write_u32(&mut header, 8, input.values.version());
+    write_u32(&mut header, 8, VERSION);
     write_u32(&mut header, 12, genes);
     write_u32(&mut header, 16, samples);
     write_u32(
         &mut header,
         20,
-        input.mode.to_flags() | if ids.is_some() { HAS_IDS } else { 0 },
+        input.mode.to_flags()
+            | input.values.value_type().flag()
+            | if ids.is_some() { HAS_IDS } else { 0 },
     );
     if let Some(table) = ids {
         write_u64(&mut header, 112, layout.feature_ids_offset as u64);
@@ -250,7 +248,7 @@ fn write_file(
     write_u32(&mut header, 28, input.transform.log_base as u32);
     write_f32(&mut header, 32, input.transform.scale_factor);
     write_f32(&mut header, 36, input.transform.pseudocount);
-    write_u64(&mut header, 40, HEADER_LEN_V2 as u64);
+    write_u64(&mut header, 40, HEADER_LEN as u64);
     write_u64(&mut header, 48, layout.values_bytes as u64);
     write_u64(&mut header, 56, layout.gene_names_offset as u64);
     write_u64(&mut header, 64, gene_names.map_or(0, |t| t.len()) as u64);

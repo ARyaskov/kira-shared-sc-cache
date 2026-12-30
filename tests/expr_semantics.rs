@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use kira_shared_sc_cache::expr_bin::counts::{
-    ExprCountsWriteInput, mmap_expr_counts, write_expr_counts,
+    ExprCountsWriteInput, mmap_expr_counts, mmap_expr_counts_with, write_expr_counts,
 };
+use kira_shared_sc_cache::expr_bin::{ExprOpenMode, mmap_expr_bin_with};
 use kira_shared_sc_cache::{
     ExprBinError, ExprBinWriteInput, ExprCacheMode, ExprTransform, ExprTransformKind, crc64_ecma,
-    mmap_expr_bin, write_expr_bin_with_metadata,
+    mmap_expr_bin, write_expr_bin, write_expr_bin_with_metadata,
 };
 
 struct Scratch(PathBuf);
@@ -123,7 +124,7 @@ fn precise_integer_counts_preserve_axis_order_and_maximum_value() {
     write_expr_counts(&path, &input).unwrap();
     assert!(matches!(
         mmap_expr_bin(&path),
-        Err(ExprBinError::UnsupportedVersion { version: 3, .. })
+        Err(ExprBinError::Format { message, .. }) if message.contains("found u64 counts")
     ));
 
     let view = mmap_expr_counts(&path).unwrap();
@@ -138,6 +139,8 @@ fn precise_integer_counts_preserve_axis_order_and_maximum_value() {
     drop(view);
 
     let mut encoded = fs::read(&path).unwrap();
+    assert_eq!(&encoded[8..12], &1u32.to_le_bytes());
+    assert_eq!(&encoded[20..24], &(1u32 | (1 << 9)).to_le_bytes());
     assert_eq!(&encoded[136..144], &16_777_217_u64.to_le_bytes());
     encoded[136] ^= 1;
     fs::write(&path, encoded).unwrap();
@@ -145,4 +148,48 @@ fn precise_integer_counts_preserve_axis_order_and_maximum_value() {
         panic!("expected payload integrity error");
     };
     assert!(message.contains("data_crc64 mismatch"));
+}
+
+#[test]
+fn typed_readers_discriminate_empty_matrices_in_both_policies() {
+    let scratch = Scratch::new();
+    let path = scratch.file();
+
+    write_expr_bin(&path, 0, 3, &[]).unwrap();
+    let float_bytes = fs::read(&path).unwrap();
+    assert_eq!(&float_bytes[8..12], &1u32.to_le_bytes());
+    assert_eq!(&float_bytes[20..24], &0u32.to_le_bytes());
+    for policy in [ExprOpenMode::Strict, ExprOpenMode::Trusted] {
+        assert!(
+            mmap_expr_bin_with(&path, policy)
+                .unwrap()
+                .values()
+                .is_empty()
+        );
+        let error = mmap_expr_counts_with(&path, policy).unwrap_err();
+        assert!(error.to_string().contains("found f32 expression values"));
+    }
+
+    write_expr_counts(
+        &path,
+        &ExprCountsWriteInput {
+            samples: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let count_bytes = fs::read(&path).unwrap();
+    assert_eq!(float_bytes.len(), count_bytes.len());
+    assert_eq!(&count_bytes[8..12], &1u32.to_le_bytes());
+    assert_eq!(&count_bytes[20..24], &(1u32 << 9).to_le_bytes());
+    for policy in [ExprOpenMode::Strict, ExprOpenMode::Trusted] {
+        assert!(
+            mmap_expr_counts_with(&path, policy)
+                .unwrap()
+                .values()
+                .is_empty()
+        );
+        let error = mmap_expr_bin_with(&path, policy).unwrap_err();
+        assert!(error.to_string().contains("found u64 counts"));
+    }
 }

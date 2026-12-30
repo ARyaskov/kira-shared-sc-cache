@@ -1,10 +1,10 @@
-//! Reader bounds and legacy values regression tests.
+//! Reader bounds and truncated header regression tests.
 
 mod common;
 use kira_shared_sc_cache::*;
 #[test]
-fn invalid_legacy_layout_and_nonfinite_values_fail_cleanly() {
-    let path = common::TempPath::file("cache", "legacy");
+fn short_expression_headers_fail_even_with_full_payload() {
+    let path = common::TempPath::file("cache", "short");
     for (dim, body) in [(1u32 << 31, vec![]), (1, f32::NAN.to_le_bytes().to_vec())] {
         let mut bytes = b"KIRAMTX\0".to_vec();
         for field in [1, dim, dim, 0] {

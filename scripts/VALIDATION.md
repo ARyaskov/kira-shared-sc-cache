@@ -2,7 +2,7 @@
 
 The validator checks 10x Matrix Market exchange (MEX) files against the
 serialized KORG cache and a new H5AD file. SciPy loads the original coordinate
-matrix. The Rust example writes a KORG 1.2 cache through the public writer
+matrix. The Rust example writes a KORG v1 cache through the public writer
 and checks it with the strict reader. A separate Python reader checks every
 CSC pointer, index and count alongside both axes, feature types, provenance,
 library sizes, per-feature totals and detection counts. AnnData then reads
@@ -48,7 +48,7 @@ cargo build --release --example validate_mex
 
 Use `--baseline /path/to/old/validate_mex` to run paired measurements.
 The validator alternates execution order and compares final KORG and dense
-cache bytes by SHA-256. The baseline example must use the same input arrays
+cache bytes by SHA-256. The baseline must write the same v1 formats and use the same input arrays
 and output files. For builds without `modality_stats`, calculate the RNA
 denominator by summing counts for gene-expression rows of each cell.
 The new reader also exports RNA library sizes and detection counts for
@@ -61,7 +61,10 @@ by `/usr/bin/time` for the whole Rust process, including input arrays and
 numeric checks. Compare medians on the same host and storage with other
 workloads idle. Timings do not include SciPy conversion or H5AD I/O.
 
-## Reference comparison against 1730a6b
+## Historical measurements for 1730a6b and 44b417e
+
+These timings predate the final v1 headers. Neither historical revision is
+a compatible byte-comparison baseline for current output.
 
 Seven paired runs per dataset on the same machine, alternating the first
 binary in each pair. Both binaries used release builds with Rust 1.100.1.
@@ -76,7 +79,7 @@ in milliseconds. Peak RSS is in MiB. These are observations, not thresholds.
 | PBMC 5k RNA + ADT | updated | 329.884 | 48.404 | 0.392 | 0.033 | 191.48 |
 
 All 2,286,884 and 9,418,199 nonzeros, respectively, matched. The KORG
-and v2 expression outputs were byte-identical across builds. The updated
+and expression outputs were byte-identical across builds. The updated
 RNA summaries matched the independent library sizes and detected-feature
 counts in all 7,947 cells. In PBMC 5k the mixed sum was 48,311,385 and the
 RNA-only sum was 32,226,290. All 5,247 RNA denominators differed from the

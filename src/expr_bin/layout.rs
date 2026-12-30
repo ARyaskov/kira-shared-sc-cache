@@ -1,6 +1,6 @@
 use super::*;
 
-/// Canonical placement of the v2 sections.
+/// Canonical placement of expression sections.
 pub(super) struct Layout {
     pub(super) values_bytes: usize,
     pub(super) gene_names_offset: usize,
@@ -19,9 +19,7 @@ pub(super) fn canonical_layout(
 ) -> Result<Layout, ExprBinError> {
     let overflow = || format_error(path, "section layout overflows usize");
     let values_bytes = values_len.checked_mul(value_width).ok_or_else(overflow)?;
-    let mut end = HEADER_LEN_V2
-        .checked_add(values_bytes)
-        .ok_or_else(overflow)?;
+    let mut end = HEADER_LEN.checked_add(values_bytes).ok_or_else(overflow)?;
     let mut place = |bytes: Option<usize>| -> Result<usize, ExprBinError> {
         match bytes {
             None => Ok(0),

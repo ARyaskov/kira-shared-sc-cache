@@ -1,10 +1,10 @@
 use super::*;
 
-/// Map and fully validate an `expr.bin` file (version 1 or 2).
+/// Map and fully validate a floating-point `expr.bin` file.
 pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
     mmap_expr_bin_with(path, ExprOpenMode::Strict)
 }
-/// Policy for modern expression files. Legacy files always receive full validation.
+/// Validation policy for expression files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExprOpenMode {
     /// Verify all values, identities and the payload checksum.
@@ -15,25 +15,22 @@ pub enum ExprOpenMode {
 }
 /// Map with an explicit validation policy. Keep the underlying file immutable.
 pub fn mmap_expr_bin_with(path: &Path, policy: ExprOpenMode) -> Result<ExprBinMmap, ExprBinError> {
-    let mmap = map_dense_file(path)?;
-    match read_u32(&mmap, 8) {
-        1 => open_v1(path, mmap),
-        VERSION => open_modern(path, mmap, VERSION, policy),
-        version => Err(ExprBinError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            version,
-        }),
-    }
+    open_dense(path, ValueType::F32, policy)
 }
 
-pub(super) fn map_dense_file(path: &Path) -> Result<Mmap, ExprBinError> {
+pub(super) fn open_dense(
+    path: &Path,
+    value_type: ValueType,
+    policy: ExprOpenMode,
+) -> Result<ExprBinMmap, ExprBinError> {
     let io = |source| ExprBinError::Io {
         path: path.to_path_buf(),
         source,
     };
     let file = File::open(path).map_err(io)?;
     let metadata = file.metadata().map_err(io)?;
-    if metadata.len() < HEADER_LEN_V1 as u64 {
+    // Read the magic and version before requiring the complete header.
+    if metadata.len() < 12 {
         return Err(ExprBinError::Truncated {
             path: path.to_path_buf(),
         });
@@ -57,74 +54,22 @@ pub(super) fn map_dense_file(path: &Path) -> Result<Mmap, ExprBinError> {
             path: path.to_path_buf(),
         });
     }
-    Ok(mmap)
-}
-
-/// Legacy layout: 24-byte header followed directly by the values; no
-/// checksum, no transform, no names.
-fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
-    let header = &mmap[..HEADER_LEN_V1];
-    let genes = read_u32(header, 12) as usize;
-    let samples = read_u32(header, 16) as usize;
-    let flags = read_u32(header, 20);
-    let mode = ExprCacheMode::from_flags(flags).unwrap_or(ExprCacheMode::Unknown);
-
-    let values_len = genes
-        .checked_mul(samples)
-        .ok_or_else(|| ExprBinError::SizeMismatch {
+    let version = read_u32(&mmap, 8);
+    if version != VERSION {
+        return Err(ExprBinError::UnsupportedVersion {
             path: path.to_path_buf(),
-            expected: usize::MAX,
-            actual: mmap.len(),
-        })?;
-    let expected_bytes = values_len
-        .checked_mul(4)
-        .and_then(|size| HEADER_LEN_V1.checked_add(size))
-        .ok_or_else(|| format_error(path, "legacy expression layout overflows usize"))?;
-    if expected_bytes != mmap.len() {
-        return Err(ExprBinError::SizeMismatch {
-            path: path.to_path_buf(),
-            expected: expected_bytes,
-            actual: mmap.len(),
+            version,
         });
     }
-
-    // SAFETY: the legacy header is aligned and the exact element count was checked.
-    let values = unsafe { section_slice::<f32>(&mmap, &(HEADER_LEN_V1..expected_bytes)) };
-    validate_finite(path, values)?;
-    Ok(ExprBinMmap {
-        mmap,
-        version: 1,
-        validation: crate::organelle_bin::ValidationStatus {
-            checksum_verified: false,
-            content_verified: true,
-        },
-        genes,
-        samples,
-        mode,
-        transform: ExprTransform::UNKNOWN,
-        values_range: HEADER_LEN_V1..expected_bytes,
-        gene_names_table: None,
-        sample_names_table: None,
-        feature_ids_table: None,
-        data_crc64: None,
-    })
-}
-
-pub(super) fn open_modern(
-    path: &Path,
-    mmap: Mmap,
-    version: u32,
-    policy: ExprOpenMode,
-) -> Result<ExprBinMmap, ExprBinError> {
-    if mmap.len() < HEADER_LEN_V2 {
+    if mmap.len() < HEADER_LEN {
         return Err(ExprBinError::Truncated {
             path: path.to_path_buf(),
         });
     }
-    let header = &mmap[..HEADER_LEN_V2];
+    let header = &mmap[..HEADER_LEN];
 
     let expected_header_crc = read_u64(header, 104);
-    let mut signed = [0u8; HEADER_LEN_V2];
+    let mut signed = [0u8; HEADER_LEN];
     signed.copy_from_slice(header);
     signed[104..112].fill(0);
     if crc64_ecma(&signed) != expected_header_crc {
@@ -137,8 +82,17 @@ pub(super) fn open_modern(
     let genes = read_u32(header, 12) as usize;
     let samples = read_u32(header, 16) as usize;
     let flags = read_u32(header, 20);
-    if flags & !(MODE_MASK | HAS_IDS) != 0 {
+    if flags & !(MODE_MASK | HAS_IDS | U64_COUNTS) != 0 {
         return Err(format_error(path, "unknown flag bits set"));
+    }
+    if flags & U64_COUNTS != value_type.flag() {
+        return Err(format_error(
+            path,
+            match value_type {
+                ValueType::F32 => "expected f32 expression values, found u64 counts",
+                ValueType::U64 => "expected u64 counts, found f32 expression values",
+            },
+        ));
     }
     let mode = ExprCacheMode::from_flags(flags)
         .ok_or_else(|| format_error(path, "unknown expression cache mode"))?;
@@ -151,7 +105,7 @@ pub(super) fn open_modern(
         pseudocount: read_f32(header, 36),
     };
     transform.validate().map_err(|m| format_error(path, m))?;
-    if version == counts::VERSION && transform != ExprTransform::RAW_COUNTS {
+    if value_type == ValueType::U64 && transform != ExprTransform::RAW_COUNTS {
         return Err(format_error(
             path,
             "integer expression files require raw counts",
@@ -180,14 +134,14 @@ pub(super) fn open_modern(
     let layout = canonical_layout(
         path,
         values_len,
-        value_width(version),
+        value_type.width(),
         (gene_names_bytes != 0).then_some(gene_names_bytes),
         (sample_names_bytes != 0).then_some(sample_names_bytes),
         (ids_bytes != 0).then_some(ids_bytes),
     )?;
     let declared = [
         ("feature_ids", ids_offset, layout.feature_ids_offset),
-        ("values", values_offset, HEADER_LEN_V2),
+        ("values", values_offset, HEADER_LEN),
         ("gene_names", gene_names_offset, layout.gene_names_offset),
         (
             "sample_names",
@@ -219,15 +173,15 @@ pub(super) fn open_modern(
 
     let expected_data_crc = read_u64(header, 96);
     let strict = policy == ExprOpenMode::Strict;
-    let values_range = check_range(&mmap, HEADER_LEN_V2, values_bytes, "values")
+    let values_range = check_range(&mmap, HEADER_LEN, values_bytes, "values")
         .map_err(|m| format_error(path, m))?;
     crate::crc64::checked_payload(
-        &mmap[HEADER_LEN_V2..],
+        &mmap[HEADER_LEN..],
         strict.then_some(expected_data_crc),
-        version == VERSION,
+        value_type == ValueType::F32,
         || format_error(path, "data_crc64 mismatch"),
         || {
-            if strict && version == VERSION {
+            if strict && value_type == ValueType::F32 {
                 // SAFETY: aligned offset and exact float byte count checked above.
                 let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
                 validate_values(path, values, transform.kind)?;
@@ -265,7 +219,6 @@ pub(super) fn open_modern(
 
     Ok(ExprBinMmap {
         mmap,
-        version,
         genes,
         samples,
         mode,
@@ -274,7 +227,7 @@ pub(super) fn open_modern(
         gene_names_table,
         feature_ids_table,
         sample_names_table,
-        data_crc64: Some(expected_data_crc),
+        data_crc64: expected_data_crc,
         validation: crate::organelle_bin::ValidationStatus {
             checksum_verified: strict,
             content_verified: strict,

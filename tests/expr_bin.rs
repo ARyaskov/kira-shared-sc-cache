@@ -12,18 +12,20 @@ use kira_shared_sc_cache::{
     write_expr_bin_with_mode,
 };
 
-const HEADER_V2: usize = 128;
+use kira_shared_sc_cache::expr_bin::{ExprOpenMode, mmap_expr_bin_with};
+
+const HEADER_LEN: usize = 128;
 
 fn temp_file(label: &str) -> TempPath {
     TempPath::file("kira_shared_expr", label)
 }
 
-/// Recompute data_crc64 and header_crc64 after patching a v2 file in place.
+/// Recompute data_crc64 and header_crc64 after patching a v1 file in place.
 fn resign(bytes: &mut [u8]) {
-    let data_crc = crc64_ecma(&bytes[HEADER_V2..]);
+    let data_crc = crc64_ecma(&bytes[HEADER_LEN..]);
     bytes[96..104].copy_from_slice(&data_crc.to_le_bytes());
     bytes[104..112].fill(0);
-    let header_crc = crc64_ecma(&bytes[..HEADER_V2]);
+    let header_crc = crc64_ecma(&bytes[..HEADER_LEN]);
     bytes[104..112].copy_from_slice(&header_crc.to_le_bytes());
 }
 
@@ -40,13 +42,13 @@ fn write_legacy_v1(path: &std::path::Path, genes: u32, samples: u32, values: &[f
 }
 
 #[test]
-fn roundtrip_legacy_writer_keeps_unknown_mode() {
-    let path = temp_file("legacy_api");
+fn roundtrip_simple_writer_keeps_unknown_mode() {
+    let path = temp_file("simple_api");
     let values: Vec<f32> = (0..6).map(|i| i as f32 * 0.5).collect();
     write_expr_bin(&path, 2, 3, &values).expect("write");
 
     let view = mmap_expr_bin(&path).expect("mmap");
-    assert_eq!(view.version(), 2);
+    assert_eq!(view.version(), 1);
     assert_eq!(view.genes(), 2);
     assert_eq!(view.samples(), 3);
     assert_eq!(view.mode(), ExprCacheMode::Unknown);
@@ -129,16 +131,15 @@ fn roundtrip_with_transform_and_names() {
 }
 
 #[test]
-fn reads_legacy_version_1_file() {
-    let path = temp_file("v1");
-    let values = [1.0f32, 2.0, 3.0, 4.0];
-    write_legacy_v1(&path, 2, 2, &values);
-    let view = mmap_expr_bin(&path).expect("v1 must open");
-    assert_eq!(view.version(), 1);
-    assert_eq!(view.mode(), ExprCacheMode::Sample);
-    assert_eq!(view.transform(), ExprTransform::UNKNOWN);
-    assert_eq!(view.data_crc64(), None);
-    assert_eq!(view.values(), &values);
+fn rejects_legacy_version_1_files_regardless_of_length() {
+    let path = temp_file("legacy_v1");
+    for samples in [2, 40] {
+        let values = vec![1.0; samples];
+        write_legacy_v1(&path, 1, samples as u32, &values);
+        for policy in [ExprOpenMode::Strict, ExprOpenMode::Trusted] {
+            assert!(mmap_expr_bin_with(&path, policy).is_err());
+        }
+    }
 }
 
 #[test]
@@ -281,12 +282,36 @@ fn unsupported_version_is_rejected() {
 }
 
 #[test]
-fn size_mismatch_on_read_for_legacy_v1() {
-    let path = temp_file("size_r");
-    // Header says 2x2 (= 16 bytes of f32) but body is empty.
-    write_legacy_v1(&path, 2, 2, &[]);
-    let err = mmap_expr_bin(&path).unwrap_err();
-    assert!(matches!(err, ExprBinError::SizeMismatch { .. }));
+fn signed_obsolete_versions_and_unknown_flags_are_rejected() {
+    let path = temp_file("obsolete");
+    write_expr_bin(&path, 1, 2, &[1.0, 2.0]).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    for version in [2u32, 3] {
+        let mut bytes = original.clone();
+        bytes[8..12].copy_from_slice(&version.to_le_bytes());
+        resign(&mut bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        for policy in [ExprOpenMode::Strict, ExprOpenMode::Trusted] {
+            assert!(matches!(
+                mmap_expr_bin_with(&path, policy),
+                Err(ExprBinError::UnsupportedVersion { version: actual, .. }) if actual == version
+            ));
+        }
+    }
+
+    for flags in [4u32, 1 << 10] {
+        let mut bytes = original.clone();
+        bytes[20..24].copy_from_slice(&flags.to_le_bytes());
+        resign(&mut bytes);
+        std::fs::write(&path, &bytes).unwrap();
+        for policy in [ExprOpenMode::Strict, ExprOpenMode::Trusted] {
+            let err = mmap_expr_bin_with(&path, policy).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(if flags == 4 { "mode" } else { "flag bits" })
+            );
+        }
+    }
 }
 
 #[test]
@@ -343,11 +368,11 @@ fn corrupted_payload_and_header_are_rejected() {
     }
 }
 
-/// Golden fingerprint of a fully populated v2 file; see the organelle test.
+/// Golden fingerprint of a fully populated v1 file; see the organelle test.
 #[test]
 fn golden_bytes_are_deterministic() {
     const GOLDEN_LEN: usize = 282;
-    const GOLDEN_CRC64: u64 = 0x24ca_6704_3699_001d;
+    const GOLDEN_CRC64: u64 = 0xe468_cab8_6abb_28bf;
 
     let write = |path: &std::path::Path| {
         let gene_names = vec!["MT-ND1".to_string(), "ATP5F1A".to_string()];

@@ -4,10 +4,8 @@ use std::path::Path;
 
 use super::{
     DenseInput, DenseValues, ExprBinError, ExprBinMmap, ExprCacheMode, ExprTransform,
-    StringTableView, map_dense_file, open_modern, read_u32, section_slice, write_dense,
+    StringTableView, ValueType, open_dense, section_slice, write_dense,
 };
-
-pub(super) const VERSION: u32 = 3;
 
 /// Input for [`write_expr_counts`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,7 +69,7 @@ impl ExprCountsMmap {
 
     /// Borrow the exact integer values in row-major order.
     pub fn values(&self) -> &[u64] {
-        // SAFETY: The version 3 reader validates the range inside the mapping
+        // SAFETY: The integer reader validates the range inside the mapping
         // and requires 8 bytes per value beginning at the aligned offset 128.
         unsafe { section_slice::<u64>(&self.inner.mmap, &self.inner.values_range) }
     }
@@ -85,7 +83,7 @@ impl ExprCountsMmap {
     }
 }
 
-/// Atomically write a version 3 expression cache with little-endian `u64` counts.
+/// Atomically write a version 1 expression cache with little-endian `u64` counts.
 pub fn write_expr_counts(
     path: &Path,
     input: &ExprCountsWriteInput<'_>,
@@ -122,15 +120,7 @@ pub fn mmap_expr_counts_with(
     path: &Path,
     policy: super::ExprOpenMode,
 ) -> Result<ExprCountsMmap, ExprBinError> {
-    let mmap = map_dense_file(path)?;
-    let version = read_u32(&mmap, 8);
-    if version != VERSION {
-        return Err(ExprBinError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            version,
-        });
-    }
     Ok(ExprCountsMmap {
-        inner: open_modern(path, mmap, version, policy)?,
+        inner: open_dense(path, ValueType::U64, policy)?,
     })
 }
