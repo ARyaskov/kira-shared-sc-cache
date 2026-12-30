@@ -1,4 +1,5 @@
 //! Write to an exclusively created sibling. Only the final rename is visible to readers.
+use crate::timing::Phase;
 use std::fs::File;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -47,9 +48,20 @@ pub(crate) fn replace_atomically<E>(
     write: impl FnOnce(File) -> Result<(), E>,
     io_error: impl Fn(Error) -> E,
 ) -> Result<(), E> {
+    replace_observed(path, |file, _| write(file), io_error, &mut |_| {})
+}
+
+pub(crate) fn replace_observed<E, F: FnMut(Phase)>(
+    path: &Path,
+    write: impl FnOnce(File, &mut F) -> Result<(), E>,
+    io_error: impl Fn(Error) -> E,
+    finish: &mut F,
+) -> Result<(), E> {
     let (tmp, file) = reserve(path).map_err(&io_error)?;
-    write(file)?;
+    finish(Phase::FileIo);
+    write(file, finish)?;
     std::fs::rename(&tmp.0, path).map_err(&io_error)?;
+    finish(Phase::Publish);
     #[cfg(unix)]
     {
         let parent = path
@@ -60,5 +72,7 @@ pub(crate) fn replace_atomically<E>(
             .and_then(|dir| dir.sync_all())
             .map_err(io_error)?;
     }
+    #[cfg(unix)]
+    finish(Phase::DirectorySync);
     Ok(())
 }

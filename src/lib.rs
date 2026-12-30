@@ -11,6 +11,8 @@ pub mod expr_bin;
 pub mod naming;
 pub mod organelle_bin;
 pub mod string_table;
+mod timing;
+pub use timing::WriteTimings;
 
 pub use blocks::{
     BlockKind, Layer, LayerDtype, LayerInput, LayerMeta, LayerValues, MatrixState, Provenance,
@@ -27,7 +29,8 @@ pub use organelle_bin::{
     AccessPattern, SharedCacheError, SharedCacheHeader, SharedCacheMmap, SharedCacheOpenOptions,
     SharedCacheOwned, SharedCacheWriteInput, mmap_shared_cache, mmap_shared_cache_with,
     read_shared_cache_header, read_shared_cache_owned, read_shared_cache_snapshot,
-    validate_dimensions, write_shared_cache, write_shared_cache_with_profile,
+    validate_dimensions, write_shared_cache, write_shared_cache_timed,
+    write_shared_cache_with_profile,
 };
 pub use string_table::StringTableView;
 pub mod layers;

@@ -383,7 +383,7 @@ def main():
             for i in range(args.repeats):
                 for binary, folder in binaries[::1 if i % 2 == 0 else -1]:
                     paired[folder].extend(benchmark(binary, oracle, folder, 1)[1])
-            for name in ("kira-organelle.bin", "expr.bin"):
+            for name in ("kira-organelle.bin", "expr.bin", "rna.u64", "detected.u32"):
                 exact(digest(work / "original" / name), digest(output / name), name)
             runs = paired[output]
             medians = {k: statistics.median(r[k] for r in runs) for k in runs[0]}

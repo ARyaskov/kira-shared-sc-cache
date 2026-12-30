@@ -3,8 +3,8 @@
 use kira_shared_sc_cache::expr_bin::write_expr_bin_with_ids;
 use kira_shared_sc_cache::{
     ExprBinWriteInput, ExprCacheMode, ExprTransform, MatrixState, Provenance,
-    SharedCacheOpenOptions, SharedCacheWriteInput, mmap_expr_bin, mmap_shared_cache,
-    mmap_shared_cache_with, read_shared_cache_header, write_shared_cache,
+    SharedCacheOpenOptions, SharedCacheWriteInput, layers::VelocityPolicy, mmap_expr_bin,
+    mmap_shared_cache, mmap_shared_cache_with, read_shared_cache_header, write_shared_cache_timed,
 };
 use std::error::Error;
 use std::fs;
@@ -101,7 +101,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
     let cache = output.join("kira-organelle.bin");
-    let write = measure(|| write_shared_cache(&cache, &inputs))?;
+    let write = write_shared_cache_timed(&cache, &inputs, VelocityPolicy::ValidateTypes)?;
     // SAFETY: This benchmark requires exclusive access to its output directory.
     // All writes finish before opening views and only replace files atomically.
     let strict = measure(|| unsafe { mmap_shared_cache(&cache) })?;
@@ -220,12 +220,22 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .eq(selected_cells.iter().map(String::as_str))
     );
-    println!(
-        "{{\"write_ms\":{:.6},\"strict_ms\":{:.6},\"trusted_ms\":{:.6},\"header_ms\":{:.6}}}",
-        write.as_secs_f64() * 1e3,
-        strict.as_secs_f64() * 1e3,
-        trusted.as_secs_f64() * 1e3,
-        header.as_secs_f64() * 1e3
-    );
+    let times = [
+        ("write", write.total()),
+        ("csc", write.csc),
+        ("metadata", write.metadata),
+        ("encoding", write.encoding),
+        ("crc", write.crc),
+        ("file_io", write.file_io),
+        ("file_sync", write.file_sync),
+        ("publish", write.publish),
+        ("directory_sync", write.directory_sync),
+        ("cleanup", write.cleanup),
+        ("strict", strict),
+        ("trusted", trusted),
+        ("header", header),
+    ];
+    let fields = times.map(|(name, time)| format!("\"{name}_ms\":{:.6}", time.as_secs_f64() * 1e3));
+    println!("{{{}}}", fields.join(","));
     Ok(())
 }

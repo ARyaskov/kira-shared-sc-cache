@@ -1,4 +1,5 @@
 use super::*;
+use crate::timing::{Phase, WriteTimings};
 
 /// A block ready to be written: table entry fields plus its payload.
 struct PendingBlock<'a> {
@@ -128,6 +129,26 @@ pub fn write_shared_cache_with_profile(
     input: &SharedCacheWriteInput<'_>,
     policy: crate::layers::VelocityPolicy,
 ) -> Result<(), SharedCacheError> {
+    write_observed(path, input, policy, &mut |_| {})
+}
+
+/// Write the same KORG bytes with the same validation and durability as
+/// [`write_shared_cache_with_profile`], returning per-phase wall times.
+/// The ordinary writers do not collect timings.
+pub fn write_shared_cache_timed(
+    path: &Path,
+    input: &SharedCacheWriteInput<'_>,
+    policy: crate::layers::VelocityPolicy,
+) -> Result<WriteTimings, SharedCacheError> {
+    crate::timing::measure(|mut finish| write_observed(path, input, policy, &mut finish))
+}
+
+fn write_observed(
+    path: &Path,
+    input: &SharedCacheWriteInput<'_>,
+    policy: crate::layers::VelocityPolicy,
+    finish: &mut impl FnMut(Phase),
+) -> Result<(), SharedCacheError> {
     let n_genes = input.genes.len();
     let n_cells = input.barcodes.len();
     if input.col_ptr.len() != n_cells + 1 {
@@ -147,6 +168,7 @@ pub fn write_shared_cache_with_profile(
         nnz,
     )?;
 
+    finish(Phase::Csc);
     validate_unique(path, input.barcodes.iter().map(String::as_str), "barcodes")?;
     let genes_table = encode_string_table(input.genes).map_err(|m| format_error(path, &m))?;
     let barcodes_table = encode_string_table(input.barcodes).map_err(|m| format_error(path, &m))?;
@@ -182,23 +204,25 @@ pub fn write_shared_cache_with_profile(
         &block_sizes,
     )?;
 
-    replace_atomically(
+    finish(Phase::Metadata);
+    crate::atomic::replace_observed(
         path,
-        |tmp| {
+        |tmp, finish| {
             write_cache_file(
                 tmp,
                 path,
                 input,
-                &genes_table,
-                &barcodes_table,
+                (&genes_table, &barcodes_table),
                 &blocks,
                 &layout,
+                finish,
             )
         },
         |source| SharedCacheError::Io {
             path: path.to_path_buf(),
             source,
         },
+        finish,
     )
 }
 
@@ -211,10 +235,10 @@ fn write_cache_file(
     file: File,
     path: &Path,
     input: &SharedCacheWriteInput<'_>,
-    genes_table: &[u8],
-    barcodes_table: &[u8],
+    (genes_table, barcodes_table): (&[u8], &[u8]),
     blocks: &[PendingBlock<'_>],
     layout: &SectionLayout,
+    finish: &mut impl FnMut(Phase),
 ) -> Result<(), SharedCacheError> {
     let io = |source| SharedCacheError::Io {
         path: path.to_path_buf(),
@@ -223,6 +247,7 @@ fn write_cache_file(
 
     file.set_len(layout.file_bytes as u64).map_err(io)?;
     let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
+    finish(Phase::FileIo);
     let mut hasher = Crc64Ecma::new();
 
     let mut block_table = Vec::with_capacity(blocks.len() * BLOCK_ENTRY_SIZE);
@@ -249,12 +274,15 @@ fn write_cache_file(
     for (b, r) in blocks.iter().zip(&layout.blocks) {
         sections.push((r.start, &b.payload));
     }
+    finish(Phase::Encoding);
     for (offset, bytes) in sections {
         debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
         hasher.update(&ZERO_PAD[..offset - cursor]);
         hasher.update(bytes);
+        finish(Phase::Crc);
         write_at(&mut writer, offset, bytes).map_err(io)?;
         cursor = offset + bytes.len();
+        finish(Phase::FileIo);
     }
     debug_assert_eq!(cursor, layout.file_bytes);
     let data_crc64 = hasher.finalize();
@@ -279,10 +307,15 @@ fn write_cache_file(
     write_u64(&mut header, 104, layout.blocks_table_offset as u64);
     write_u64(&mut header, 112, layout.file_bytes as u64);
     write_u64(&mut header, 128, data_crc64);
+    finish(Phase::Encoding);
     let header_crc64 = crc64_ecma(&header);
+    finish(Phase::Crc);
     write_u64(&mut header, 120, header_crc64);
     write_at(&mut writer, 0, &header).map_err(io)?;
 
     let file = writer.into_inner().map_err(|err| io(err.into_error()))?;
-    file.sync_all().map_err(io)
+    finish(Phase::FileIo);
+    file.sync_all().map_err(io)?;
+    finish(Phase::FileSync);
+    Ok(())
 }

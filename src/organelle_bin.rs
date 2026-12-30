@@ -8,7 +8,7 @@ mod writer;
 use layout::{SectionLayout, canonical_layout, parse_header};
 pub use reader::{mmap_shared_cache, mmap_shared_cache_with, read_shared_cache_snapshot};
 use statistics::{CscStats, scan_csc};
-pub use writer::{write_shared_cache, write_shared_cache_with_profile};
+pub use writer::{write_shared_cache, write_shared_cache_timed, write_shared_cache_with_profile};
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -20,7 +20,6 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use thiserror::Error;
 
-use crate::atomic::replace_atomically;
 use crate::backing::CacheBytes;
 use crate::blocks::{
     BLOCK_ENTRY_SIZE, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput, LayerMeta, LayerValues,

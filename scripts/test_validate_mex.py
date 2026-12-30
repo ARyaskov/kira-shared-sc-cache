@@ -111,6 +111,12 @@ class ValidationTests(unittest.TestCase):
         ], check=True, capture_output=True)
         manifest = json.loads((self.work / "report.json.expr.json").read_text(encoding="utf-8"))
         statistics = json.loads(report.read_text(encoding="utf-8"))
+        for run in statistics["runs"]:
+            phases = ("csc", "metadata", "encoding", "crc", "file_io", "file_sync",
+                      "publish", "directory_sync", "cleanup")
+            durations = [run[f"{phase}_ms"] for phase in phases]
+            self.assertTrue(all(t >= 0 for t in durations))
+            self.assertAlmostEqual(sum(durations), run["write_ms"], delta=0.00001)
         self.assertEqual(statistics["expression_sha256"], manifest["expression_sha256"])
         self.assertEqual(manifest["source_provenance"], {"producer": None, "matrix_state": "raw"})
         self.assertEqual(manifest["normalization"]["target_sum"], 10000)

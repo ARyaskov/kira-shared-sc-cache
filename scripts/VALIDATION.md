@@ -127,3 +127,26 @@ The extra RNA summary checks run after the timed operations and contribute
 to the updated process RSS. No cold-cache, large atlas or velocity performance
 claims follow from this comparison. The H5AD check uses the Python adapter
 and does not imply native HDF5 support in the Rust crate.
+
+## KORG write profiling
+
+The example uses `write_shared_cache_timed`. Ordinary writers perform no
+clock reads. The report contains wall-clock milliseconds for each phase
+of every successful write. Use `--baseline /path/to/older/validate_mex` to
+alternate the order of the two binaries and compare the hashes of both
+caches and both RNA vectors. The older binary need not expose phase timings.
+
+- `csc_ms` covers validation and summary statistics in a single traversal.
+- `metadata_ms` covers labels, optional blocks, layers and layout.
+- `encoding_ms` and `crc_ms` separate header and table construction from checksums.
+- `file_io_ms` includes creation, sizing, seeks, buffered writes and flushing.
+- `file_sync_ms` measures the completed file's sync call.
+- `publish_ms` covers file close and replacement. `directory_sync_ms` measures
+  syncing the parent directory on Unix and is zero on other platforms.
+- `cleanup_ms` includes final resource release.
+
+These intervals sum to `write_ms` within a single run. Medians of individual
+phases need not add up to the median total. For fractional contributions
+divide accumulated phase durations by accumulated total time across runs.
+Buffered I/O can move physical work to later sync calls. The measured times
+include scheduling delays and cannot be interpreted as CPU time.
