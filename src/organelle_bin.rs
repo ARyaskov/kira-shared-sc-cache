@@ -12,8 +12,8 @@ use thiserror::Error;
 
 use crate::atomic::replace_atomically;
 use crate::blocks::{
-    BLOCK_ENTRY_SIZE, BLOCK_NAME_MAX, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput,
-    LayerMeta, LayerValues, Provenance,
+    BLOCK_ENTRY_SIZE, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput, LayerMeta, LayerValues,
+    Provenance,
 };
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, aligned_end, check_range, le_bytes, read_u16, read_u32, read_u64,
@@ -774,9 +774,8 @@ fn decode_blocks(
                 out.gene_n_cells_range = Some(r.clone());
             }
             BlockKind::Layer => {
-                if entry.name.is_empty() {
-                    return Err(format_error(path, "Layer block must be named"));
-                }
+                crate::blocks::validate_layer_name(&entry.name)
+                    .map_err(|m| format_error(path, &m))?;
                 let dtype = LayerDtype::from_flags(entry.flags).ok_or_else(|| {
                     format_error(path, &format!("unknown layer dtype flags {}", entry.flags))
                 })?;
@@ -940,9 +939,7 @@ fn build_blocks<'a>(
         }
     }
     for layer in layers {
-        if layer.name.is_empty() {
-            return Err(format_error(path, "layer name must not be empty"));
-        }
+        crate::blocks::validate_layer_name(layer.name).map_err(|m| format_error(path, &m))?;
         let (flags, payload): (u32, &'a [u8]) = match layer.values {
             LayerInput::U32(v) => (LayerDtype::U32 as u32, le_bytes(v)),
             LayerInput::F32(v) => {
@@ -964,14 +961,6 @@ fn build_blocks<'a>(
         });
     }
 
-    for b in &blocks {
-        if b.name.len() > BLOCK_NAME_MAX {
-            return Err(format_error(
-                path,
-                &format!("block name {:?} exceeds 32 bytes", b.name),
-            ));
-        }
-    }
     Ok(blocks)
 }
 

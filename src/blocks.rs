@@ -132,6 +132,13 @@ pub(crate) struct BlockEntry {
     pub name: String,
 }
 
+pub(crate) fn validate_layer_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > BLOCK_NAME_MAX || name.contains('\0') {
+        return Err("layer name must contain 1 to 32 UTF-8 bytes without NUL".into());
+    }
+    Ok(())
+}
+
 impl BlockEntry {
     pub(crate) fn encode(&self) -> [u8; BLOCK_ENTRY_SIZE] {
         debug_assert!(self.name.len() <= BLOCK_NAME_MAX);
