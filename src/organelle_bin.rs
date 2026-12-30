@@ -344,21 +344,25 @@ pub fn validate_dimensions(path: &Path) -> Result<(u64, u64), SharedCacheError> 
 /// Open with [`mmap_shared_cache`] and copy the base matrix into owned
 /// vectors.
 pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCacheError> {
-    let mapped = mmap_shared_cache(path)?;
-    let col_ptr = mapped.col_ptr().to_vec();
-    let row_idx = mapped.row_idx().to_vec();
-    let values_u32 = mapped.values_u32().to_vec();
-    Ok(SharedCacheOwned {
-        path: path.to_path_buf(),
-        n_genes: mapped.n_genes as u64,
-        n_cells: mapped.n_cells as u64,
-        nnz: mapped.nnz as u64,
-        genes: mapped.genes().to_vec(),
-        barcodes: mapped.barcodes().to_vec(),
-        col_ptr,
-        row_idx,
-        values_u32,
-    })
+    Ok(mmap_shared_cache(path)?.copy_base(path))
+}
+impl SharedCacheMmap {
+    pub(crate) fn copy_base(&self, path: &Path) -> SharedCacheOwned {
+        let col_ptr = self.col_ptr().to_vec();
+        let row_idx = self.row_idx().to_vec();
+        let values_u32 = self.values_u32().to_vec();
+        SharedCacheOwned {
+            path: path.to_path_buf(),
+            n_genes: self.n_genes as u64,
+            n_cells: self.n_cells as u64,
+            nnz: self.nnz as u64,
+            genes: self.genes().to_vec(),
+            barcodes: self.barcodes().to_vec(),
+            col_ptr,
+            row_idx,
+            values_u32,
+        }
+    }
 }
 
 /// Expected access pattern of the mapping after validation, forwarded to
@@ -876,6 +880,9 @@ fn validate_unique<'a>(
 ) -> Result<(), SharedCacheError> {
     let mut seen: HashSet<&str> = HashSet::with_capacity(values.len());
     for v in values {
+        if v.trim().is_empty() {
+            return Err(format_error(path, &format!("{field} contains a blank key")));
+        }
         if !seen.insert(v) {
             return Err(format_error(
                 path,

@@ -26,6 +26,7 @@ const VERSION: u32 = 2;
 const HEADER_LEN_V1: usize = 24;
 /// Current header, padded to two section boundaries.
 const HEADER_LEN_V2: usize = 128;
+const HAS_IDS: u32 = 1 << 8;
 const MODE_MASK: u32 = 0xFF;
 
 const WRITE_BUF: usize = 1 << 20;
@@ -318,10 +319,18 @@ pub struct ExprBinMmap {
     values_range: Range<usize>,
     gene_names_table: Option<Range<usize>>,
     sample_names_table: Option<Range<usize>>,
+    feature_ids_table: Option<Range<usize>>,
     data_crc64: Option<u64>,
 }
 
 impl ExprBinMmap {
+    /// Stable identifiers, independent of possibly repeated display names.
+    pub fn feature_ids(&self) -> Option<StringTableView<'_>> {
+        self.feature_ids_table
+            .as_ref()
+            .map(|r| StringTableView::from_validated(&self.mmap[r.clone()]))
+    }
+
     /// On-disk format version (1 = legacy, 2 = current).
     pub fn version(&self) -> u32 {
         self.version
@@ -421,6 +430,7 @@ struct Layout {
     values_bytes: usize,
     gene_names_offset: usize,
     sample_names_offset: usize,
+    feature_ids_offset: usize,
     file_bytes: usize,
 }
 
@@ -430,6 +440,7 @@ fn canonical_layout(
     value_width: usize,
     gene_names_bytes: Option<usize>,
     sample_names_bytes: Option<usize>,
+    feature_ids_bytes: Option<usize>,
 ) -> Result<Layout, ExprBinError> {
     let overflow = || format_error(path, "section layout overflows usize");
     let values_bytes = values_len.checked_mul(value_width).ok_or_else(overflow)?;
@@ -450,7 +461,9 @@ fn canonical_layout(
     };
     let gene_names_offset = place(gene_names_bytes)?;
     let sample_names_offset = place(sample_names_bytes)?;
+    let feature_ids_offset = place(feature_ids_bytes)?;
     Ok(Layout {
+        feature_ids_offset,
         values_bytes,
         gene_names_offset,
         sample_names_offset,
@@ -463,10 +476,19 @@ pub fn write_expr_bin_with_metadata(
     path: &Path,
     input: &ExprBinWriteInput<'_>,
 ) -> Result<(), ExprBinError> {
+    write_expr_bin_with_ids(path, input, None)
+}
+/// Write expression values with an optional independent stable row axis.
+pub fn write_expr_bin_with_ids(
+    path: &Path,
+    input: &ExprBinWriteInput<'_>,
+    feature_ids: Option<&[String]>,
+) -> Result<(), ExprBinError> {
     validate_values(path, input.values, input.transform.kind)?;
     write_dense(
         path,
         DenseInput {
+            feature_ids,
             genes: input.genes,
             samples: input.samples,
             values: DenseValues::Float(input.values),
@@ -508,6 +530,7 @@ impl<'a> DenseValues<'a> {
 }
 
 struct DenseInput<'a> {
+    feature_ids: Option<&'a [String]>,
     genes: usize,
     samples: usize,
     values: DenseValues<'a>,
@@ -547,6 +570,16 @@ fn write_dense(path: &Path, input: DenseInput<'_>) -> Result<(), ExprBinError> {
         .validate()
         .map_err(|m| format_error(path, m))?;
 
+    let ids = input
+        .feature_ids
+        .map(|names| {
+            if names.len() != input.genes {
+                return Err(format_error(path, "feature ID count does not match genes"));
+            }
+            validate_unique(path, names.iter().map(String::as_str))?;
+            encode_string_table(names).map_err(|e| format_error(path, e))
+        })
+        .transpose()?;
     let gene_names = match input.gene_names {
         Some(names) => {
             if names.len() != input.genes {
@@ -572,6 +605,7 @@ fn write_dense(path: &Path, input: DenseInput<'_>) -> Result<(), ExprBinError> {
         value_width(input.values.version()),
         gene_names.as_ref().map(Vec::len),
         sample_names.as_ref().map(Vec::len),
+        ids.as_ref().map(Vec::len),
     )?;
 
     replace_atomically(
@@ -585,6 +619,7 @@ fn write_dense(path: &Path, input: DenseInput<'_>) -> Result<(), ExprBinError> {
                 samples,
                 gene_names.as_deref(),
                 sample_names.as_deref(),
+                ids.as_deref(),
                 &layout,
             )
         },
@@ -604,6 +639,7 @@ fn write_file(
     samples: u32,
     gene_names: Option<&[u8]>,
     sample_names: Option<&[u8]>,
+    ids: Option<&[u8]>,
     layout: &Layout,
 ) -> Result<(), ExprBinError> {
     let io = |source| ExprBinError::Io {
@@ -621,6 +657,9 @@ fn write_file(
     if let Some(table) = sample_names {
         sections.push((layout.sample_names_offset, table));
     }
+    if let Some(table) = ids {
+        sections.push((layout.feature_ids_offset, table));
+    }
     let mut cursor = HEADER_LEN_V2;
     for (offset, bytes) in sections {
         debug_assert!(offset >= cursor && offset - cursor < ALIGNMENT);
@@ -637,7 +676,15 @@ fn write_file(
     write_u32(&mut header, 8, input.values.version());
     write_u32(&mut header, 12, genes);
     write_u32(&mut header, 16, samples);
-    write_u32(&mut header, 20, input.mode.to_flags());
+    write_u32(
+        &mut header,
+        20,
+        input.mode.to_flags() | if ids.is_some() { HAS_IDS } else { 0 },
+    );
+    if let Some(table) = ids {
+        write_u64(&mut header, 112, layout.feature_ids_offset as u64);
+        write_u64(&mut header, 120, table.len() as u64);
+    }
     write_u32(&mut header, 24, input.transform.kind as u32);
     write_u32(&mut header, 28, input.transform.log_base as u32);
     write_f32(&mut header, 32, input.transform.scale_factor);
@@ -740,6 +787,7 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
         values_range: HEADER_LEN_V1..expected_bytes,
         gene_names_table: None,
         sample_names_table: None,
+        feature_ids_table: None,
         data_crc64: None,
     })
 }
@@ -763,14 +811,14 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
     if crc64_ecma(&signed) != expected_header_crc {
         return Err(format_error(path, "header_crc64 mismatch"));
     }
-    if header[112..].iter().any(|&b| b != 0) {
+    if read_u32(header, 20) & HAS_IDS == 0 && header[112..].iter().any(|&b| b != 0) {
         return Err(format_error(path, "reserved header bytes must be zero"));
     }
 
     let genes = read_u32(header, 12) as usize;
     let samples = read_u32(header, 16) as usize;
     let flags = read_u32(header, 20);
-    if flags & !MODE_MASK != 0 {
+    if flags & !(MODE_MASK | HAS_IDS) != 0 {
         return Err(format_error(path, "unknown flag bits set"));
     }
     let mode = ExprCacheMode::from_flags(flags)
@@ -800,6 +848,11 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
     let gene_names_bytes = field(64, "gene_names_bytes")?;
     let sample_names_offset = field(72, "sample_names_offset")?;
     let sample_names_bytes = field(80, "sample_names_bytes")?;
+    let ids_offset = field(112, "feature_ids_offset")?;
+    let ids_bytes = field(120, "feature_ids_bytes")?;
+    if (flags & HAS_IDS != 0) != (ids_bytes != 0) {
+        return Err(format_error(path, "feature ID flag and size disagree"));
+    }
     let file_bytes = field(88, "file_bytes")?;
 
     let values_len = genes
@@ -811,8 +864,10 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
         value_width(version),
         (gene_names_bytes != 0).then_some(gene_names_bytes),
         (sample_names_bytes != 0).then_some(sample_names_bytes),
+        (ids_bytes != 0).then_some(ids_bytes),
     )?;
     let declared = [
+        ("feature_ids", ids_offset, layout.feature_ids_offset),
         ("values", values_offset, HEADER_LEN_V2),
         ("gene_names", gene_names_offset, layout.gene_names_offset),
         (
@@ -865,6 +920,13 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
             .map_err(|m| format_error(path, m))?;
         Ok(Some(r))
     };
+    let feature_ids_table = table(ids_offset, ids_bytes, genes, "feature_ids")?;
+    if let Some(r) = &feature_ids_table {
+        validate_unique(
+            path,
+            StringTableView::from_validated(&mmap[r.clone()]).iter(),
+        )?;
+    }
     let gene_names_table = table(gene_names_offset, gene_names_bytes, genes, "gene_names")?;
     let sample_names_table = table(
         sample_names_offset,
@@ -886,6 +948,7 @@ fn open_modern(path: &Path, mmap: Mmap, version: u32) -> Result<ExprBinMmap, Exp
         transform,
         values_range,
         gene_names_table,
+        feature_ids_table,
         sample_names_table,
         data_crc64: Some(expected_data_crc),
     })
@@ -933,10 +996,13 @@ fn validate_unique<'a>(
 ) -> Result<(), ExprBinError> {
     let mut seen = std::collections::HashSet::with_capacity(names.len());
     for n in names {
+        if n.trim().is_empty() {
+            return Err(format_error(path, "blank expression axis key"));
+        }
         if !seen.insert(n) {
             return Err(format_error(
                 path,
-                format!("sample_names must be unique: duplicate {n:?}"),
+                format!("axis keys must be unique: duplicate {n:?}"),
             ));
         }
     }

@@ -17,3 +17,9 @@ version 3 and the raw count transform. Its value section is row-major
 little-endian `u64` with exactly eight bytes per value.
 `expr_bin::counts::mmap_expr_counts` reads this version. The floating-point
 reader and older releases reject it as an unsupported version.
+
+The opt-in row ID extension for versions 2 and 3 sets flag bit 8 and stores
+an offset and byte count as two little-endian u64 fields at 112 and 120.
+The final 64-byte-aligned string table has one unique nonblank ID per row.
+Without the flag those fields remain zero. Readers without extension support
+reject this flag. Display names may repeat.

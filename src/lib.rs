@@ -29,3 +29,5 @@ pub use organelle_bin::{
 pub use string_table::StringTableView;
 pub mod layers;
 pub mod modality;
+pub mod owned;
+pub use owned::{OwnedLayer, SharedCacheOwnedFull, read_shared_cache_owned_full};

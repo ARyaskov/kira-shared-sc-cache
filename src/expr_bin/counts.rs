@@ -35,6 +35,11 @@ pub struct ExprCountsMmap {
 }
 
 impl ExprCountsMmap {
+    /// Stable row identifiers when present.
+    pub fn feature_ids(&self) -> Option<StringTableView<'_>> {
+        self.inner.feature_ids()
+    }
+
     /// Number of rows (genes).
     pub fn genes(&self) -> usize {
         self.inner.genes()
@@ -81,9 +86,18 @@ pub fn write_expr_counts(
     path: &Path,
     input: &ExprCountsWriteInput<'_>,
 ) -> Result<(), ExprBinError> {
+    write_expr_counts_with_ids(path, input, None)
+}
+/// Write integer counts with an optional independent stable row axis.
+pub fn write_expr_counts_with_ids(
+    path: &Path,
+    input: &ExprCountsWriteInput<'_>,
+    feature_ids: Option<&[String]>,
+) -> Result<(), ExprBinError> {
     write_dense(
         path,
         DenseInput {
+            feature_ids,
             genes: input.genes,
             samples: input.samples,
             values: DenseValues::Counts(input.values),
