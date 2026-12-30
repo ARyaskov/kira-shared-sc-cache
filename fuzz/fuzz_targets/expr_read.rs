@@ -9,11 +9,13 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     let input = common::Input::new(data);
     if let Ok(view) = mmap_expr_bin(input.path()) {
-        let _ = view.values().iter().sum::<f32>();
-        let _ = view.gene_names().map(|t| t.iter().count());
-        let _ = view.sample_names().map(|t| t.iter().count());
-        if view.genes() > 0 && view.samples() > 0 {
-            let _ = view.get(view.genes() - 1, view.samples() - 1);
+        let values = view.values();
+        assert_eq!(values.len(), view.genes * view.samples);
+        if let Some(last) = values.last() {
+            assert_eq!(
+                view.get(view.genes - 1, view.samples - 1).to_bits(),
+                last.to_bits()
+            );
         }
     }
 });
