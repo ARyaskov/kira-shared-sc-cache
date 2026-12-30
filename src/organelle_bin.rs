@@ -63,6 +63,7 @@ pub enum SharedCacheError {
 /// invariants cannot be broken after construction.
 #[derive(Debug)]
 pub struct SharedCacheMmap {
+    validation: ValidationStatus,
     mmap: Mmap,
     n_genes: usize,
     n_cells: usize,
@@ -84,7 +85,19 @@ pub struct SharedCacheMmap {
     layers: Vec<(LayerMeta, Range<usize>)>,
 }
 
+/// Checks actually completed on this mapping. Legacy files have no payload checksum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidationStatus {
+    /// The stored payload checksum was present and matched.
+    pub checksum_verified: bool,
+    /// The CSC data, identity constraints and available statistics were checked.
+    pub content_verified: bool,
+}
 impl SharedCacheMmap {
+    /// Query the validation evidence for this file, independent of its format version.
+    pub fn validation_status(&self) -> ValidationStatus {
+        self.validation
+    }
     /// Number of genes (matrix rows).
     pub fn n_genes(&self) -> usize {
         self.n_genes
@@ -141,8 +154,8 @@ impl SharedCacheMmap {
         (col_ptr[cell + 1] - col_ptr[cell]) as usize
     }
 
-    /// Library size (sum of counts over all rows) per cell, verified against
-    /// the matrix on open. `None` for files written before format 1.2.
+    /// Library size (sum of counts over all rows) per cell, if recorded.
+    /// Only verified when `validation_status().content_verified` is true.
     pub fn cell_libsize(&self) -> Option<&[u64]> {
         // SAFETY: see `col_ptr`; block payloads are 64-byte aligned.
         self.cell_libsize_range
@@ -150,7 +163,7 @@ impl SharedCacheMmap {
             .map(|r| unsafe { section_slice::<u64>(&self.mmap, r) })
     }
 
-    /// Total counts per gene, verified on open. `None` before format 1.2.
+    /// Total counts per gene, if recorded. Check `validation_status()` before use.
     pub fn gene_totals(&self) -> Option<&[u64]> {
         // SAFETY: see `cell_libsize`.
         self.gene_totals_range
@@ -611,7 +624,7 @@ pub fn mmap_shared_cache_with(
         &mmap,
         &entries,
         &layout.blocks,
-        n_genes,
+        (n_genes, n_cells),
         nnz,
         stats.as_ref(),
     )?;
@@ -627,6 +640,10 @@ pub fn mmap_shared_cache_with(
     }
 
     Ok(SharedCacheMmap {
+        validation: ValidationStatus {
+            checksum_verified: data_crc64.is_some() && options.verify_checksum,
+            content_verified: options.validate_content,
+        },
         mmap,
         n_genes,
         n_cells,
@@ -671,7 +688,7 @@ fn decode_blocks(
     mmap: &Mmap,
     entries: &[BlockEntry],
     ranges: &[Range<usize>],
-    n_genes: usize,
+    (n_genes, n_cells): (usize, usize),
     nnz: usize,
     stats: Option<&CscStats>,
 ) -> Result<DecodedBlocks, SharedCacheError> {
@@ -743,7 +760,7 @@ fn decode_blocks(
             BlockKind::CellLibsize => {
                 expect_plain("CellLibsize")?;
                 // SAFETY: block payloads are 64-byte aligned and in bounds.
-                let stored = unsafe { stats_slice::<u64>(path, mmap, r, "CellLibsize")? };
+                let stored = unsafe { stats_slice::<u64>(path, mmap, r, n_cells, "CellLibsize")? };
                 if stats.is_some_and(|s| stored != s.cell_libsize.as_slice()) {
                     return Err(format_error(
                         path,
@@ -755,7 +772,7 @@ fn decode_blocks(
             BlockKind::GeneTotals => {
                 expect_plain("GeneTotals")?;
                 // SAFETY: see CellLibsize.
-                let stored = unsafe { stats_slice::<u64>(path, mmap, r, "GeneTotals")? };
+                let stored = unsafe { stats_slice::<u64>(path, mmap, r, n_genes, "GeneTotals")? };
                 if stats.is_some_and(|s| stored != s.gene_totals.as_slice()) {
                     return Err(format_error(
                         path,
@@ -767,7 +784,7 @@ fn decode_blocks(
             BlockKind::GeneNCells => {
                 expect_plain("GeneNCells")?;
                 // SAFETY: see CellLibsize.
-                let stored = unsafe { stats_slice::<u32>(path, mmap, r, "GeneNCells")? };
+                let stored = unsafe { stats_slice::<u32>(path, mmap, r, n_genes, "GeneNCells")? };
                 if stats.is_some_and(|s| stored != s.gene_n_cells.as_slice()) {
                     return Err(format_error(
                         path,
@@ -827,12 +844,13 @@ unsafe fn stats_slice<'a, T: crate::bytes::LeBytes>(
     path: &Path,
     mmap: &'a Mmap,
     r: &Range<usize>,
+    count: usize,
     name: &str,
 ) -> Result<&'a [T], SharedCacheError> {
-    if !r.len().is_multiple_of(std::mem::size_of::<T>()) {
+    if count.checked_mul(std::mem::size_of::<T>()) != Some(r.len()) {
         return Err(format_error(
             path,
-            &format!("{name} block length is not a multiple of the element size"),
+            &format!("{name} block length disagrees with the axis size"),
         ));
     }
     // SAFETY: forwarded from the caller contract.
