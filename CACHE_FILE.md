@@ -108,7 +108,7 @@ Conceptual C layout:
 struct OrganelleHeaderV1 {
   u8  magic[4];          // "KORG"
   u16 version_major;     // 1
-  u16 version_minor;     // 1 (0 = legacy, no payload checksum)
+  u16 version_minor;     // 2 (0 = legacy, no payload checksum)
   u32 endian_tag;        // 0x12345678 (LE)
   u32 header_size;       // 256
 
@@ -199,7 +199,8 @@ reader against the CSC arrays, so all consumers share identical per-cell and
 per-gene totals without rescanning `nnz` entries. The number of detected
 features per cell is `col_ptr[c + 1] - col_ptr[c]` and is not stored. When
 `FeatureTypes` is present the totals still span all rows; consumers that need
-per-modality library sizes must recompute them for their feature type.
+per-modality library sizes can call `modality_stats` on a content-validated
+view. Missing feature types do not establish that every row is RNA.
 
 `genes` in the base layout remains the display name (typically the symbol).
 Symbols are not unique and mitochondrial prefixes are species-specific
@@ -243,15 +244,19 @@ Well-known names:
 | `ambiguous` | `u32` | UMIs that cannot be assigned |
 | `ambient_corrected` | `f32` | counts after ambient-RNA correction (e.g. SoupX, CellBender) |
 
-For the velocity layers `spliced + unspliced + ambiguous` SHOULD equal
-`values_u32` at every position; `values_u32` stays the authoritative raw
-count matrix.
+Only require `spliced + unspliced + ambiguous == values_u32` when the
+producer defines a partition of the same raw matrix. Use
+`layers::validate_layer_profile` for this opt-in check. Independent CSC
+layers can be aligned with `CscLayer::align_to` after matching both axes.
+A nonzero outside the base support is unrepresentable in 1.2 and must not
+be silently discarded. Named layers require 1 to 32 UTF-8 bytes without NUL.
 
 ## 6. `expr.bin` (dense expression cache)
 
 `expr.bin` stores a dense, row-major `genes x samples` `f32` matrix that a
 pipeline has already prepared (per-sample, per-cluster or per-cell
-aggregates). Format version **2**; version 1 files are read as legacy.
+aggregates) in version **2**. Version **3** stores exact integer counts
+(see §6.3). Version 1 files are read as legacy.
 
 ### 6.1 Header v2 (128 bytes)
 
@@ -261,8 +266,8 @@ struct ExprHeaderV2 {
   u32 version;              // 2
   u32 genes;                // rows
   u32 samples;              // columns
-  u32 flags;                // low byte = mode: 0 unknown, 1 sample, 2 cluster, 3 cell; other bits 0
-  u32 transform_kind;       // 0 unknown, 1 raw counts, 2 size-factor normalized, 3 log normalized, 4 scaled
+  u32 flags;                // low byte = mode: 0 unknown, 1 sample, 2 cluster, 3 cell; bit 8 = row IDs
+  u32 transform_kind;       // 0 unknown, 1 raw counts, 2 size-factor normalized, 3 log normalized, 4 scaled, 5 estimates
   u32 log_base;             // 0 none, 1 natural, 2 log2, 10 log10
   f32 scale_factor;         // target column sum (1e4 = CP10K, 1e6 = CPM); 0 = unspecified / n.a.
   f32 pseudocount;          // added before the log (1 for log1p); 0 = n.a.
@@ -275,22 +280,24 @@ struct ExprHeaderV2 {
   u64 file_bytes;
   u64 data_crc64;           // CRC-64/ECMA-182 of [128, file_bytes)
   u64 header_crc64;         // CRC-64/ECMA-182 of the header with this field zeroed
-  u8  reserved[16];         // zero
+  u64 feature_ids_offset;   // 0 without flag bit 8
+  u64 feature_ids_bytes;    // 0 without flag bit 8
 };
 ```
 
 Layout is canonical: `values` start at 128; `gene_names` (string table,
 `genes` entries) and `sample_names` (string table, `samples` entries, unique)
-follow in that order, each present table starting at the previous end
+follow in that order, then the optional unique feature IDs, each present table starting at the previous end
 rounded up to 64 bytes; `file_bytes` is the end of the last section. Readers
-recompute the layout and reject deviations, verify both checksums, and
-require every value to be finite.
+recompute the layout and reject deviations. Strict readers verify both checksums
+and the value domain. Trusted mode checks the header and structure only.
+It is intended for previously verified immutable snapshots.
 
 Transform descriptor consistency rules (validated on write and read):
 
 | kind | scale_factor | pseudocount | log_base |
 | --- | --- | --- | --- |
-| unknown, raw counts, scaled | 0 | 0 | none |
+| unknown, raw counts, estimates, scaled | 0 | 0 | none |
 | size-factor normalized | >= 0 | 0 | none |
 | log normalized | >= 0 | >= 0 | natural / log2 / log10 |
 

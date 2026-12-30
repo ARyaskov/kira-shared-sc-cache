@@ -255,7 +255,9 @@ header and are the right tools for a quick existence or dimension check.
 
 Dense row-major `genes x samples` `f32` matrix (format v2). The file records
 which transformation produced the values, so a consumer can refuse to
-log-normalize twice or to mix CPM with CP10K.
+log-normalize twice or to mix CPM with CP10K. For integer pseudobulk use
+[the exact u64 API](EXPR_COUNTS.md) (format v3). A caller with stable row
+IDs can use `expr_bin::write_expr_bin_with_ids` even for repeated symbols.
 
 ### Write
 
@@ -348,11 +350,7 @@ Detailed format contract is documented in:
 
 - [`CACHE_FILE.md`](./CACHE_FILE.md)
 
-## License
-
-MIT
-
-### Validation targets
+## Validation targets
 
 `cargo test --test mutation` exercises this checkout. It generates sparse
 and dense inputs, mutates serialized fields and checks failed replacements.
@@ -363,3 +361,16 @@ The separate fuzz workspace targets the published reader pinned in
 
 See the [compatibility checks](scripts/compat/README.md) for the reader-first
 migration from 0.2.1 and tests against three downstream command-line tools.
+
+
+### Scientific validation
+
+The [10x comparison](scripts/VALIDATION.md) checks sparse count matrices,
+axis identity, RNA-specific library sizes, H5AD exchange and log-normalized
+expression. When copying a cache, use `read_shared_cache_owned_full` to
+retain feature IDs, feature types, provenance and layers. The original
+`read_shared_cache_owned` projects only the base matrix.
+
+## License
+
+MIT
