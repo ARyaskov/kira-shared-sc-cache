@@ -37,19 +37,16 @@ pub(crate) fn encode_string_table(strings: &[String]) -> Result<Vec<u8>, String>
         .map_err(|_| "cannot reserve string table")?;
     out.extend_from_slice(&count.to_le_bytes());
 
-    let mut blob: Vec<u8> = Vec::with_capacity(total_bytes);
-    let mut offsets: Vec<u32> = Vec::with_capacity(strings.len() + 1);
-    offsets.push(0);
-    for s in strings {
-        blob.extend_from_slice(s.as_bytes());
-        let next = u32::try_from(blob.len()).map_err(|_| "string table exceeds u32 range")?;
-        offsets.push(next);
+    // The total byte length already fits in u32. Emit offsets before the blob.
+    let mut offset = 0u32;
+    out.extend_from_slice(&offset.to_le_bytes());
+    for value in strings {
+        offset += value.len() as u32;
+        out.extend_from_slice(&offset.to_le_bytes());
     }
-    for off in offsets {
-        out.extend_from_slice(&off.to_le_bytes());
+    for value in strings {
+        out.extend_from_slice(value.as_bytes());
     }
-    out.extend_from_slice(&blob);
-
     Ok(out)
 }
 

@@ -614,7 +614,17 @@ pub fn mmap_shared_cache_with(
     let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
     let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
     let stats = if options.validate_content {
-        Some(scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?)
+        let needs_stats = entries.iter().any(|e| {
+            matches!(
+                BlockKind::from_u32(e.kind),
+                Some(BlockKind::CellLibsize | BlockKind::GeneTotals | BlockKind::GeneNCells)
+            )
+        });
+        Some(if needs_stats {
+            scan_csc::<true>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
+        } else {
+            scan_csc::<false>(path, col_ptr, row_idx, values_u32, n_genes, nnz)?
+        })
     } else {
         None
     };
@@ -888,7 +898,7 @@ struct PendingBlock<'a> {
 fn build_blocks<'a>(
     path: &Path,
     input: &SharedCacheWriteInput<'a>,
-    stats: &CscStats,
+    stats: &'a CscStats,
 ) -> Result<Vec<PendingBlock<'a>>, SharedCacheError> {
     let n_genes = input.genes.len();
     let mut blocks = Vec::new();
@@ -933,19 +943,19 @@ fn build_blocks<'a>(
         kind: BlockKind::CellLibsize,
         flags: 0,
         name: "",
-        payload: Cow::Owned(le_bytes(&stats.cell_libsize).to_vec()),
+        payload: Cow::Borrowed(le_bytes(&stats.cell_libsize)),
     });
     blocks.push(PendingBlock {
         kind: BlockKind::GeneTotals,
         flags: 0,
         name: "",
-        payload: Cow::Owned(le_bytes(&stats.gene_totals).to_vec()),
+        payload: Cow::Borrowed(le_bytes(&stats.gene_totals)),
     });
     blocks.push(PendingBlock {
         kind: BlockKind::GeneNCells,
         flags: 0,
         name: "",
-        payload: Cow::Owned(le_bytes(&stats.gene_n_cells).to_vec()),
+        payload: Cow::Borrowed(le_bytes(&stats.gene_n_cells)),
     });
 
     let nnz = input.values_u32.len();
@@ -1004,7 +1014,7 @@ pub fn write_shared_cache(
     }
 
     let nnz = input.values_u32.len();
-    let stats = scan_csc(
+    let stats = scan_csc::<true>(
         path,
         input.col_ptr,
         input.row_idx,
@@ -1296,7 +1306,7 @@ struct CscStats {
 ///
 /// Canonical CSC stores only structural non-zeros: an explicit zero would
 /// inflate per-cell "detected genes" derived from `col_ptr` deltas.
-fn scan_csc(
+fn scan_csc<const STATS: bool>(
     path: &Path,
     col_ptr: &[u64],
     row_idx: &[u32],
@@ -1322,9 +1332,9 @@ fn scan_csc(
 
     let n_cells = col_ptr.len() - 1;
     let mut stats = CscStats {
-        cell_libsize: Vec::with_capacity(n_cells),
-        gene_totals: vec![0u64; n_genes],
-        gene_n_cells: vec![0u32; n_genes],
+        cell_libsize: Vec::with_capacity(if STATS { n_cells } else { 0 }),
+        gene_totals: vec![0u64; if STATS { n_genes } else { 0 }],
+        gene_n_cells: vec![0u32; if STATS { n_genes } else { 0 }],
     };
 
     for obs in 0..n_cells {
@@ -1360,11 +1370,15 @@ fn scan_csc(
                 ));
             }
             prev = Some(row);
-            libsize += u64::from(value);
-            stats.gene_totals[row as usize] += u64::from(value);
-            stats.gene_n_cells[row as usize] += 1;
+            if STATS {
+                libsize += u64::from(value);
+                stats.gene_totals[row as usize] += u64::from(value);
+                stats.gene_n_cells[row as usize] += 1;
+            }
         }
-        stats.cell_libsize.push(libsize);
+        if STATS {
+            stats.cell_libsize.push(libsize);
+        }
     }
 
     Ok(stats)
@@ -1406,4 +1420,20 @@ pub(crate) fn format_error(path: &Path, message: &str) -> SharedCacheError {
 /// File length as `usize`, failing on hosts that cannot address it.
 fn file_len(path: &Path, len: u64) -> Result<usize, SharedCacheError> {
     to_usize(len, "file length").map_err(|m| format_error(path, &m))
+}
+
+#[cfg(test)]
+mod allocation_tests {
+    use super::*;
+    #[test]
+    fn legacy_scan_checks_entries_without_allocating_totals() {
+        let stats = scan_csc::<false>(Path::new("matrix"), &[0, 1], &[0], &[1], 50_000, 1).unwrap();
+        assert_eq!(
+            stats.cell_libsize.capacity()
+                + stats.gene_totals.capacity()
+                + stats.gene_n_cells.capacity(),
+            0
+        );
+        assert!(scan_csc::<false>(Path::new("matrix"), &[0, 1], &[0], &[0], 1, 1).is_err());
+    }
 }
