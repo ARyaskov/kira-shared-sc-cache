@@ -315,3 +315,14 @@ struct ExprHeaderV1 {
 
 Values follow immediately at offset 24. No checksum, no transform descriptor
 (reported as unknown), no names.
+
+## Reproducible sources
+
+A source record requires all three fields, including explicit size and CRC
+for an empty file. Use canonical decimal indices and sizes without leading
+zeros. A source name must contain a non-whitespace character.
+
+Use the optional provenance keys `count_method`, `count_unit`,
+`annotation_release`, `kref_assembly_id`, `kref_annotation_id` and
+`filter_parameters` for the counting protocol, units, release, reference
+identities and exact filters. Preserve unfamiliar metadata on transfer.

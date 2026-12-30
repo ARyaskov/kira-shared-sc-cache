@@ -252,7 +252,24 @@ const KNOWN_KEYS: [&str; 7] = [
     KEY_MATRIX_STATE,
 ];
 
+#[derive(Default)]
+struct SourceFields {
+    name: Option<String>,
+    bytes: Option<u64>,
+    crc64: Option<u64>,
+}
+
 impl Provenance {
+    /// Recommended keys in `extra` for reproducible upstream counting and filtering.
+    pub const ANALYSIS_KEYS: [&'static str; 6] = [
+        "count_method",
+        "count_unit",
+        "annotation_release",
+        "kref_assembly_id",
+        "kref_annotation_id",
+        "filter_parameters",
+    ];
+
     /// Flatten into sorted, unique `key, value` pairs.
     pub(crate) fn to_pairs(&self) -> Result<Vec<String>, String> {
         let mut map: BTreeMap<String, String> = BTreeMap::new();
@@ -277,6 +294,9 @@ impl Provenance {
             }
         }
         for (i, src) in self.sources.iter().enumerate() {
+            if src.name.trim().is_empty() {
+                return Err("source name must not be empty".into());
+            }
             map.insert(format!("{SOURCE_PREFIX}{i}.name"), src.name.clone());
             map.insert(format!("{SOURCE_PREFIX}{i}.bytes"), src.bytes.to_string());
             map.insert(
@@ -304,7 +324,7 @@ impl Provenance {
             return Err("provenance table must hold key/value pairs".to_string());
         }
         let mut out = Self::default();
-        let mut sources: BTreeMap<usize, SourceFile> = BTreeMap::new();
+        let mut sources: BTreeMap<usize, SourceFields> = BTreeMap::new();
         let mut prev_key: Option<&str> = None;
         for [key, value] in pairs.as_chunks::<2>().0 {
             let (key, value) = (key.as_str(), value.as_str());
@@ -337,24 +357,35 @@ impl Provenance {
                     let (idx, field) = rest
                         .split_once('.')
                         .ok_or_else(|| format!("malformed provenance key {key:?}"))?;
-                    let idx: usize = idx
+                    let number: usize = idx
                         .parse()
                         .map_err(|_| format!("malformed provenance key {key:?}"))?;
-                    let src = sources.entry(idx).or_insert_with(|| SourceFile {
-                        name: String::new(),
-                        bytes: 0,
-                        crc64: 0,
-                    });
+                    if idx != number.to_string() {
+                        return Err(format!("noncanonical source index {idx:?}"));
+                    }
+                    let src = sources.entry(number).or_default();
                     match field {
-                        "name" => src.name = value.to_string(),
+                        "name" if !value.trim().is_empty() => src.name = Some(value.to_owned()),
                         "bytes" => {
-                            src.bytes = value
+                            let n: u64 = value
                                 .parse()
                                 .map_err(|_| format!("malformed value for {key:?}"))?;
+                            if value != n.to_string() {
+                                return Err("noncanonical source size".into());
+                            }
+                            src.bytes = Some(n);
                         }
                         "crc64" => {
-                            src.crc64 = u64::from_str_radix(value, 16)
-                                .map_err(|_| format!("malformed value for {key:?}"))?;
+                            if value.len() != 16
+                                || !value
+                                    .bytes()
+                                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                            {
+                                return Err("expected 16 lowercase hexadecimal digits".into());
+                            }
+                            src.crc64 = Some(
+                                u64::from_str_radix(value, 16).map_err(|_| "invalid checksum")?,
+                            );
                         }
                         _ => return Err(format!("unknown provenance source field {key:?}")),
                     }
@@ -368,7 +399,11 @@ impl Provenance {
             if idx != expected {
                 return Err("provenance source indices must be contiguous from 0".to_string());
             }
-            out.sources.push(src);
+            out.sources.push(SourceFile {
+                name: src.name.ok_or("missing source name")?,
+                bytes: src.bytes.ok_or("missing source size")?,
+                crc64: src.crc64.ok_or("missing source checksum")?,
+            });
         }
         Ok(out)
     }
@@ -430,5 +465,39 @@ mod tests {
         assert!(Provenance::from_pairs(&unsorted).is_err());
         let dup = vec!["a".to_string(), "1".into(), "a".into(), "2".into()];
         assert!(Provenance::from_pairs(&dup).is_err());
+    }
+}
+
+#[cfg(test)]
+mod provenance_validation {
+    use super::*;
+    #[test]
+    fn explicit_zero_is_distinct_from_missing() {
+        let valid = Provenance {
+            sources: vec![SourceFile {
+                name: "empty".into(),
+                bytes: 0,
+                crc64: 0,
+            }],
+            ..Default::default()
+        };
+        let pairs = valid.to_pairs().unwrap();
+        assert_eq!(Provenance::from_pairs(&pairs).unwrap(), valid);
+        for i in [0, 2, 4] {
+            let mut v = pairs.clone();
+            v.drain(i..i + 2);
+            assert!(Provenance::from_pairs(&v).is_err());
+        }
+        for (i, val) in [
+            (0, "source.00.bytes"),
+            (1, "00"),
+            (3, "ABCD"),
+            (3, "000000000000000A"),
+            (5, ""),
+        ] {
+            let mut v = pairs.clone();
+            v[i] = val.into();
+            assert!(Provenance::from_pairs(&v).is_err());
+        }
     }
 }
