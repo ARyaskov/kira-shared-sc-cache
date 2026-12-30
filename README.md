@@ -377,3 +377,14 @@ retain feature IDs, feature types, provenance and layers. The original
 ## License
 
 MIT
+
+### Choosing byte storage
+
+Use file mappings only if the file remains immutable for the lifetime of
+the view and every borrow. Atomic replacement is safe. In-place writes or
+truncation by any process violate this requirement, including after a
+successful strict open. For files controlled by other tools use
+`read_shared_cache_snapshot`, `read_expr_bin_snapshot` or
+`expr_bin::read_typed_expr_snapshot`. These readers validate a private
+aligned copy. Both owned KORG readers also use this path, so peak memory
+during conversion includes the snapshot and the detached vectors.

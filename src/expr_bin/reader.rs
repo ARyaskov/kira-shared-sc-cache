@@ -1,6 +1,9 @@
 use super::*;
 
 /// Map and fully validate a floating-point `expr.bin` file.
+///
+/// Keep the backing file immutable while the view exists. See
+/// [`mmap_expr_bin_with`] and [`read_expr_bin_snapshot`].
 pub fn mmap_expr_bin(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
     mmap_expr_bin_with(path, ExprOpenMode::Strict)
 }
@@ -13,7 +16,13 @@ pub enum ExprOpenMode {
     /// Check structure and header only. Use only with immutable, previously verified input.
     Trusted,
 }
-/// Map with an explicit validation policy. Keep the underlying file immutable.
+/// Map with an explicit validation policy.
+///
+/// The backing file must remain unchanged until the view and its borrows
+/// are dropped. Direct writes and truncation from any process violate this
+/// requirement, even in strict mode. Atomic replacement by the library's
+/// writer leaves the mapped file alone. For a potentially modified input use
+/// [`read_expr_bin_snapshot`].
 pub fn mmap_expr_bin_with(path: &Path, policy: ExprOpenMode) -> Result<ExprBinMmap, ExprBinError> {
     open_dense(path, Some(ValueType::F32), policy).map(|(_, mapping)| mapping)
 }
@@ -43,42 +52,58 @@ pub(super) fn open_dense(
         let _ = mmap.advise(memmap2::Advice::Sequential);
     }
 
-    if &mmap[..8] == b"KIRAEXP1" {
-        return Err(format_error(
-            path,
-            "KIRAEXP1 is a sparse kira-spliceqc scratch file, expected a dense KIRAMTX cache",
-        ));
-    }
-    if &mmap[..8] != MAGIC {
-        return Err(ExprBinError::InvalidMagic {
-            path: path.to_path_buf(),
-        });
-    }
-    let version = read_u32(&mmap, 8);
-    if version != VERSION {
-        return Err(ExprBinError::UnsupportedVersion {
-            path: path.to_path_buf(),
-            version,
-        });
-    }
-    if mmap.len() < HEADER_LEN {
-        return Err(ExprBinError::Truncated {
-            path: path.to_path_buf(),
-        });
-    }
-    let header = &mmap[..HEADER_LEN];
+    decode_dense(path, CacheBytes::Mapped(mmap), expected_type, policy)
+}
 
-    let expected_header_crc = read_u64(header, 104);
-    let mut signed = [0u8; HEADER_LEN];
-    signed.copy_from_slice(header);
-    signed[104..112].fill(0);
-    if crc64_ecma(&signed) != expected_header_crc {
-        return Err(format_error(path, "header_crc64 mismatch"));
-    }
-    if read_u32(header, 20) & HAS_IDS == 0 && header[112..].iter().any(|&b| b != 0) {
-        return Err(format_error(path, "reserved header bytes must be zero"));
-    }
+/// Read and strictly validate floating-point expression in a private snapshot.
+///
+/// The view owns a copy of the file and survives later changes to the source.
+/// A concurrent modification during the read can produce an I/O or
+/// validation error.
+pub fn read_expr_bin_snapshot(path: &Path) -> Result<ExprBinMmap, ExprBinError> {
+    read_dense_snapshot(path, Some(ValueType::F32)).map(|(_, view)| view)
+}
 
+pub(super) fn read_dense_snapshot(
+    path: &Path,
+    expected_type: Option<ValueType>,
+) -> Result<(ValueType, ExprBinMmap), ExprBinError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let io = |source| ExprBinError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io)?;
+    let len = to_usize(file.metadata().map_err(io)?.len(), "file length")
+        .map_err(|m| format_error(path, m))?;
+    let mut prefix = [0u8; HEADER_LEN];
+    let prefix_len = len.min(HEADER_LEN);
+    file.read_exact(&mut prefix[..prefix_len]).map_err(io)?;
+    let header = checked_header(path, &prefix[..prefix_len])?;
+    let declared_len =
+        to_usize(read_u64(header, 88), "file_bytes").map_err(|m| format_error(path, m))?;
+    if declared_len != len {
+        return Err(ExprBinError::SizeMismatch {
+            path: path.to_path_buf(),
+            expected: declared_len,
+            actual: len,
+        });
+    }
+    file.seek(SeekFrom::Start(0)).map_err(io)?;
+
+    let bytes = CacheBytes::read_snapshot(&mut file, len).map_err(io)?;
+    decode_dense(path, bytes, expected_type, ExprOpenMode::Strict)
+}
+
+fn decode_dense(
+    path: &Path,
+    bytes: CacheBytes,
+    expected_type: Option<ValueType>,
+    policy: ExprOpenMode,
+) -> Result<(ValueType, ExprBinMmap), ExprBinError> {
+    let mmap: &[u8] = &bytes;
+    let header = checked_header(path, mmap)?;
     let genes = read_u32(header, 12) as usize;
     let samples = read_u32(header, 16) as usize;
     let flags = read_u32(header, 20);
@@ -179,8 +204,8 @@ pub(super) fn open_dense(
 
     let expected_data_crc = read_u64(header, 96);
     let strict = policy == ExprOpenMode::Strict;
-    let values_range = check_range(&mmap, HEADER_LEN, values_bytes, "values")
-        .map_err(|m| format_error(path, m))?;
+    let values_range =
+        check_range(mmap, HEADER_LEN, values_bytes, "values").map_err(|m| format_error(path, m))?;
     crate::crc64::checked_payload(
         &mmap[HEADER_LEN..],
         strict.then_some(expected_data_crc),
@@ -189,7 +214,7 @@ pub(super) fn open_dense(
         || {
             if strict && value_type == ValueType::F32 {
                 // SAFETY: aligned offset and exact float byte count checked above.
-                let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
+                let values = unsafe { section_slice::<f32>(mmap, &values_range) };
                 validate_values(path, values, transform)?;
             }
             Ok(())
@@ -199,7 +224,7 @@ pub(super) fn open_dense(
         if bytes == 0 {
             return Ok(None);
         }
-        let r = check_range(&mmap, offset, bytes, name).map_err(|m| format_error(path, m))?;
+        let r = check_range(mmap, offset, bytes, name).map_err(|m| format_error(path, m))?;
         StringTableView::validate(&mmap[r.clone()], Some(count), name)
             .map_err(|m| format_error(path, m))?;
         Ok(Some(r))
@@ -226,7 +251,7 @@ pub(super) fn open_dense(
     Ok((
         value_type,
         ExprBinMmap {
-            mmap,
+            mmap: bytes,
             genes,
             samples,
             mode,
@@ -242,4 +267,49 @@ pub(super) fn open_dense(
             },
         },
     ))
+}
+
+fn checked_header<'a>(path: &Path, bytes: &'a [u8]) -> Result<&'a [u8], ExprBinError> {
+    if bytes.len() < 12 {
+        return Err(ExprBinError::Truncated {
+            path: path.to_path_buf(),
+        });
+    }
+    if &bytes[..8] == b"KIRAEXP1" {
+        return Err(format_error(
+            path,
+            "KIRAEXP1 is a sparse kira-spliceqc scratch file, expected a dense KIRAMTX cache",
+        ));
+    }
+    if &bytes[..8] != MAGIC {
+        return Err(ExprBinError::InvalidMagic {
+            path: path.to_path_buf(),
+        });
+    }
+    let version = read_u32(bytes, 8);
+    if version != VERSION {
+        return Err(ExprBinError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            version,
+        });
+    }
+    if bytes.len() < HEADER_LEN {
+        return Err(ExprBinError::Truncated {
+            path: path.to_path_buf(),
+        });
+    }
+    let header = &bytes[..HEADER_LEN];
+
+    let expected_header_crc = read_u64(header, 104);
+    let mut signed = [0u8; HEADER_LEN];
+    signed.copy_from_slice(header);
+    signed[104..112].fill(0);
+    if crc64_ecma(&signed) != expected_header_crc {
+        return Err(format_error(path, "header_crc64 mismatch"));
+    }
+    if read_u32(header, 20) & HAS_IDS == 0 && header[112..].iter().any(|&b| b != 0) {
+        return Err(format_error(path, "reserved header bytes must be zero"));
+    }
+
+    Ok(header)
 }

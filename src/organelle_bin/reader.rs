@@ -1,6 +1,10 @@
 use super::*;
 
 /// Open with [`SharedCacheOpenOptions::STRICT`].
+///
+/// The opened file must remain unchanged for the lifetime of the view. See
+/// [`mmap_shared_cache_with`]. Use [`read_shared_cache_snapshot`] if the file
+/// may be modified in place.
 pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
     mmap_shared_cache_with(path, &SharedCacheOpenOptions::STRICT)
 }
@@ -10,6 +14,13 @@ pub fn mmap_shared_cache(path: &Path) -> Result<SharedCacheMmap, SharedCacheErro
 /// Always performed: header CRC, canonical section and block layout,
 /// bounds and string-table structure. Subject to `options`: payload
 /// checksum, CSC scan, uniqueness, statistics and layer checks.
+///
+/// The file backing the mapping must remain unchanged until the returned
+/// view and its borrows are dropped. In-place writes and truncation from
+/// any process violate this requirement, even in strict mode. The library's
+/// atomic writer replaces the directory entry without editing the mapped
+/// file. Use [`read_shared_cache_snapshot`] for sources you cannot keep
+/// immutable.
 pub fn mmap_shared_cache_with(
     path: &Path,
     options: &SharedCacheOpenOptions,
@@ -33,8 +44,47 @@ pub fn mmap_shared_cache_with(
         let _ = mmap.advise(memmap2::Advice::Sequential);
     }
 
-    let header = &mmap[..HEADER_SIZE];
-    let parsed = parse_header(path, header, file_len(path, metadata.len())?)?;
+    decode_shared_cache(path, CacheBytes::Mapped(mmap), options)
+}
+
+/// Read and strictly validate a KORG cache in aligned private memory.
+///
+/// This view does not require a file mapping or an immutable source file.
+/// Changes after the read do not affect it. A modification during the read
+/// can cause an I/O or validation error. Memory use includes a complete
+/// copy of the binary cache.
+pub fn read_shared_cache_snapshot(path: &Path) -> Result<SharedCacheMmap, SharedCacheError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let io = |source| SharedCacheError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = File::open(path).map_err(io)?;
+    let len = file_len(path, file.metadata().map_err(io)?.len())?;
+    if len < HEADER_SIZE {
+        return Err(format_error(path, "file too small"));
+    }
+    // Reject a bad header before allocating storage for the payload.
+    let mut header = [0u8; HEADER_SIZE];
+    file.read_exact(&mut header).map_err(io)?;
+    parse_header(path, &header, len)?;
+    file.seek(SeekFrom::Start(0)).map_err(io)?;
+
+    let bytes = CacheBytes::read_snapshot(&mut file, len).map_err(io)?;
+    decode_shared_cache(path, bytes, &SharedCacheOpenOptions::STRICT)
+}
+
+fn decode_shared_cache(
+    path: &Path,
+    bytes: CacheBytes,
+    options: &SharedCacheOpenOptions,
+) -> Result<SharedCacheMmap, SharedCacheError> {
+    let mmap: &[u8] = &bytes;
+    let header = mmap
+        .get(..HEADER_SIZE)
+        .ok_or_else(|| format_error(path, "file too small"))?;
+    let parsed = parse_header(path, header, mmap.len())?;
 
     let field = |offset: usize, what: &str| -> Result<usize, SharedCacheError> {
         to_usize(read_u64(header, offset), what).map_err(|m| format_error(path, &m))
@@ -77,7 +127,7 @@ pub fn mmap_shared_cache_with(
     let table_bytes = n_blocks
         .checked_mul(BLOCK_ENTRY_SIZE)
         .ok_or_else(|| format_error(path, "block table size overflows usize"))?;
-    let table_range = range(path, &mmap, blocks_offset, table_bytes, "block table")?;
+    let table_range = range(path, mmap, blocks_offset, table_bytes, "block table")?;
     entries
         .try_reserve_exact(n_blocks)
         .map_err(|_| format_error(path, "cannot reserve block table"))?;
@@ -144,7 +194,7 @@ pub fn mmap_shared_cache_with(
             || {
                 let genes_table = validate_table(
                     path,
-                    &mmap,
+                    mmap,
                     layout.genes_table_offset,
                     genes_table_bytes,
                     Some(n_genes),
@@ -152,7 +202,7 @@ pub fn mmap_shared_cache_with(
                 )?;
                 let barcodes_table = validate_table(
                     path,
-                    &mmap,
+                    mmap,
                     layout.barcodes_table_offset,
                     barcodes_table_bytes,
                     Some(n_cells),
@@ -165,21 +215,21 @@ pub fn mmap_shared_cache_with(
 
                 let col_ptr_range = range(
                     path,
-                    &mmap,
+                    mmap,
                     layout.col_ptr_offset,
                     layout.col_ptr_bytes,
                     "col_ptr",
                 )?;
                 let row_idx_range = range(
                     path,
-                    &mmap,
+                    mmap,
                     layout.row_idx_offset,
                     layout.row_idx_bytes,
                     "row_idx",
                 )?;
                 let values_u32_range = range(
                     path,
-                    &mmap,
+                    mmap,
                     layout.values_u32_offset,
                     layout.values_u32_bytes,
                     "values_u32",
@@ -187,9 +237,9 @@ pub fn mmap_shared_cache_with(
 
                 // SAFETY: ranges are in bounds, 64-byte aligned (canonical layout) and
                 // sized as exact multiples of the element width.
-                let col_ptr = unsafe { section_slice::<u64>(&mmap, &col_ptr_range) };
-                let row_idx = unsafe { section_slice::<u32>(&mmap, &row_idx_range) };
-                let values_u32 = unsafe { section_slice::<u32>(&mmap, &values_u32_range) };
+                let col_ptr = unsafe { section_slice::<u64>(mmap, &col_ptr_range) };
+                let row_idx = unsafe { section_slice::<u32>(mmap, &row_idx_range) };
+                let values_u32 = unsafe { section_slice::<u32>(mmap, &values_u32_range) };
                 let stats = if options.validate_content {
                     Some(scan_csc(path, col_ptr, row_idx, values_u32, n_genes, nnz)?)
                 } else {
@@ -198,7 +248,7 @@ pub fn mmap_shared_cache_with(
 
                 let blocks = decode_blocks(
                     path,
-                    &mmap,
+                    &bytes,
                     &entries,
                     &layout.blocks,
                     (n_genes, n_cells),
@@ -217,7 +267,7 @@ pub fn mmap_shared_cache_with(
             },
         )?;
     #[cfg(unix)]
-    {
+    if let CacheBytes::Mapped(mmap) = &bytes {
         let advice = match options.access {
             AccessPattern::Normal => memmap2::Advice::Normal,
             AccessPattern::Sequential => memmap2::Advice::Sequential,
@@ -232,7 +282,7 @@ pub fn mmap_shared_cache_with(
             checksum_verified: options.verify_checksum,
             content_verified: options.validate_content,
         },
-        mmap,
+        mmap: bytes,
         n_genes,
         n_cells,
         nnz,
@@ -272,7 +322,7 @@ struct DecodedBlocks {
 /// `Layer`, whose entries are sorted by strictly ascending name.
 fn decode_blocks(
     path: &Path,
-    mmap: &Mmap,
+    mmap: &CacheBytes,
     entries: &[BlockEntry],
     ranges: &[Range<usize>],
     (n_genes, n_cells): (usize, usize),

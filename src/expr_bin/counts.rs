@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::{
     DenseInput, DenseValues, ExprBinError, ExprBinMmap, ExprCacheMode, ExprTransform,
-    StringTableView, ValueType, open_dense, section_slice, write_dense,
+    StringTableView, ValueType, open_dense, read_dense_snapshot, section_slice, write_dense,
 };
 
 /// Input for [`write_expr_counts`].
@@ -24,7 +24,10 @@ pub struct ExprCountsWriteInput<'a> {
     pub sample_names: Option<&'a [String]>,
 }
 
-/// Validated view of a dense integer expression file.
+/// Validated integer expression backed by a file mapping or a snapshot.
+///
+/// Mapped views require an immutable backing file. See [`mmap_expr_counts`]
+/// and [`read_expr_counts_snapshot`].
 #[derive(Debug)]
 pub struct ExprCountsMmap {
     // Internal metadata and byte ranges are shared with float expression files.
@@ -112,15 +115,30 @@ pub fn write_expr_counts_with_ids(
 }
 
 /// Map and fully validate an exact integer expression file.
+///
+/// Keep the backing file immutable until the view and its borrows are
+/// dropped. For other inputs use [`read_expr_counts_snapshot`].
 pub fn mmap_expr_counts(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
     mmap_expr_counts_with(path, super::ExprOpenMode::Strict)
 }
-/// Open exact counts with the selected validation policy.
+/// Map exact counts with the selected validation policy.
+///
+/// The backing file must remain unchanged until the view and all borrows
+/// are dropped. See [`super::mmap_expr_bin_with`].
 pub fn mmap_expr_counts_with(
     path: &Path,
     policy: super::ExprOpenMode,
 ) -> Result<ExprCountsMmap, ExprBinError> {
     Ok(ExprCountsMmap {
         inner: open_dense(path, Some(ValueType::U64), policy)?.1,
+    })
+}
+
+/// Read and strictly validate exact integer counts in a private snapshot.
+///
+/// Later changes to the source do not affect the returned view.
+pub fn read_expr_counts_snapshot(path: &Path) -> Result<ExprCountsMmap, ExprBinError> {
+    Ok(ExprCountsMmap {
+        inner: read_dense_snapshot(path, Some(ValueType::U64))?.1,
     })
 }

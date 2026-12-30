@@ -6,7 +6,7 @@ mod statistics;
 mod writer;
 
 use layout::{SectionLayout, canonical_layout, parse_header};
-pub use reader::{mmap_shared_cache, mmap_shared_cache_with};
+pub use reader::{mmap_shared_cache, mmap_shared_cache_with, read_shared_cache_snapshot};
 use statistics::{CscStats, scan_csc};
 pub use writer::{write_shared_cache, write_shared_cache_with_profile};
 
@@ -21,6 +21,7 @@ use memmap2::Mmap;
 use thiserror::Error;
 
 use crate::atomic::replace_atomically;
+use crate::backing::CacheBytes;
 use crate::blocks::{
     BLOCK_ENTRY_SIZE, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput, LayerMeta, LayerValues,
     Provenance,
@@ -75,16 +76,16 @@ pub enum SharedCacheError {
     },
 }
 
-/// Memory-mapped, validated view of a `kira-organelle.bin` file.
+/// Validated view over a file mapping or a private snapshot of a KORG cache.
 ///
-/// All fields are private: the zero-copy accessors below build slices from
-/// byte ranges that were validated once in [`mmap_shared_cache`], so the
-/// invariants cannot be broken after construction.
+/// The accessors borrow ranges from the backing bytes. Mapped views rely on
+/// the file remaining immutable. See [`mmap_shared_cache`] and
+/// [`read_shared_cache_snapshot`].
 #[derive(Debug)]
 pub struct SharedCacheMmap {
     pub(crate) assays: std::sync::OnceLock<crate::modality::AssayIndex>,
     validation: ValidationStatus,
-    mmap: Mmap,
+    mmap: CacheBytes,
     n_genes: usize,
     n_cells: usize,
     nnz: usize,
@@ -104,7 +105,7 @@ pub struct SharedCacheMmap {
     layers: Vec<(LayerMeta, Range<usize>)>,
 }
 
-/// Checks actually completed on this mapping.
+/// Checks actually completed on this view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValidationStatus {
     /// The stored payload checksum was present and matched.
@@ -357,10 +358,10 @@ pub fn validate_dimensions(path: &Path) -> Result<(u64, u64), SharedCacheError> 
     Ok((header.n_genes, header.n_cells))
 }
 
-/// Open with [`mmap_shared_cache`] and copy the base matrix into owned
-/// vectors.
+/// Read through [`read_shared_cache_snapshot`] and copy the base matrix into
+/// editable vectors. Optional blocks are omitted.
 pub fn read_shared_cache_owned(path: &Path) -> Result<SharedCacheOwned, SharedCacheError> {
-    Ok(mmap_shared_cache(path)?.copy_base(path))
+    Ok(read_shared_cache_snapshot(path)?.copy_base(path))
 }
 impl SharedCacheMmap {
     pub(crate) fn copy_base(&self, path: &Path) -> SharedCacheOwned {
@@ -440,10 +441,10 @@ impl SharedCacheOpenOptions {
 ///
 /// # Safety
 ///
-/// `r` must be a validated, 64-byte aligned payload range inside `mmap`.
+/// `r` must be a validated payload range inside `mmap` aligned for `T`.
 unsafe fn stats_slice<'a, T: crate::bytes::LeBytes>(
     path: &Path,
-    mmap: &'a Mmap,
+    mmap: &'a [u8],
     r: &Range<usize>,
     count: usize,
     name: &'static str,

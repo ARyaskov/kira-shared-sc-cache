@@ -3,7 +3,9 @@
 //! See CACHE_FILE.md §6.
 
 mod dispatch;
-pub use dispatch::{TypedExprMmap, mmap_typed_expr, mmap_typed_expr_with};
+pub use dispatch::{
+    TypedExprMmap, mmap_typed_expr, mmap_typed_expr_with, read_typed_expr_snapshot,
+};
 
 mod layout;
 mod reader;
@@ -11,8 +13,8 @@ mod transform;
 mod writer;
 
 use layout::{Layout, canonical_layout};
-use reader::open_dense;
-pub use reader::{ExprOpenMode, mmap_expr_bin, mmap_expr_bin_with};
+pub use reader::{ExprOpenMode, mmap_expr_bin, mmap_expr_bin_with, read_expr_bin_snapshot};
+use reader::{open_dense, read_dense_snapshot};
 pub use transform::{ExprCacheMode, ExprTransform, ExprTransformKind, LogBase};
 use writer::{DenseInput, DenseValues, write_dense};
 pub use writer::{
@@ -28,6 +30,7 @@ use memmap2::Mmap;
 use thiserror::Error;
 
 use crate::atomic::replace_atomically;
+use crate::backing::CacheBytes;
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, check_range, le_bytes, read_f32, read_u32, read_u64, section_slice,
     to_usize, write_at, write_f32, write_u32, write_u64,
@@ -149,11 +152,14 @@ pub struct ExprBinWriteInput<'a> {
     pub sample_names: Option<&'a [String]>,
 }
 
-/// Memory-mapped, validated view of an `expr.bin` file.
+/// Validated floating-point expression backed by a file mapping or a snapshot.
+///
+/// Mapped views require an immutable backing file. See [`mmap_expr_bin`] and
+/// [`read_expr_bin_snapshot`].
 #[derive(Debug)]
 pub struct ExprBinMmap {
     validation: crate::organelle_bin::ValidationStatus,
-    mmap: Mmap,
+    mmap: CacheBytes,
     genes: usize,
     samples: usize,
     mode: ExprCacheMode,

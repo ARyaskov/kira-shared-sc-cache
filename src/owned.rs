@@ -2,7 +2,7 @@
 use crate::organelle_bin::format_error;
 use crate::{
     Layer, LayerInput, LayerValues, Provenance, SharedCacheError, SharedCacheMmap,
-    SharedCacheOwned, SharedCacheWriteInput, mmap_shared_cache, write_shared_cache,
+    SharedCacheOwned, SharedCacheWriteInput, read_shared_cache_snapshot, write_shared_cache,
 };
 use std::path::Path;
 
@@ -62,9 +62,9 @@ impl SharedCacheMmap {
         })
     }
 }
-/// Read and detach all known blocks.
+/// Read and detach all known blocks through [`read_shared_cache_snapshot`].
 pub fn read_shared_cache_owned_full(path: &Path) -> Result<SharedCacheOwnedFull, SharedCacheError> {
-    mmap_shared_cache(path)?.to_owned_full(path)
+    read_shared_cache_snapshot(path)?.to_owned_full(path)
 }
 impl SharedCacheOwnedFull {
     /// Validate the edited matrix and atomically publish it.
