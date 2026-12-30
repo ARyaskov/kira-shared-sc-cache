@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-kira-shared-sc-cache = "=0.2.1"
+kira-shared-sc-cache = "=0.3.0"
 
 [[bin]]
 name = "organelle_read"

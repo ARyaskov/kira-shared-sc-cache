@@ -16,7 +16,9 @@ impl Input {
             std::env::temp_dir()
         };
         let path = dir.join(format!("kira_fuzz_{}_{n}.bin", std::process::id()));
-        std::fs::write(&path, data).expect("write fuzz input");
+        use std::io::Write;
+        let mut file = std::fs::File::create_new(&path).expect("create fuzz input");
+        file.write_all(data).expect("write fuzz input");
         Self(path)
     }
 

@@ -357,8 +357,12 @@ Detailed format contract is documented in:
 
 `cargo test --test mutation` exercises this checkout. It generates sparse
 and dense inputs, mutates serialized fields and checks failed replacements.
-The separate fuzz workspace targets the published reader pinned in
-`fuzz/Cargo.toml`. Its smoke job is a compatibility check for that release.
+Run `python3 scripts/fuzz_checkout.py` for a bounded local seed smoke test,
+or use `--seconds 60` with nightly and cargo-fuzz for instrumented fuzzing.
+The script stages the fuzz workspace with a temporary Cargo override and
+verifies the resolved library source against this checkout. Both targets
+start with current v1 files, including empty matrices, exact counts and
+invalid inputs with recomputed checksums.
 
 ### Upgrading pipeline readers
 
