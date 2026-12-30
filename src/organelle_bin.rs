@@ -467,7 +467,7 @@ pub fn mmap_shared_cache_with(
         barcodes_table_bytes,
         &[],
     )?;
-    let mut entries: Vec<BlockEntry> = Vec::with_capacity(n_blocks);
+    let mut entries: Vec<BlockEntry> = Vec::new();
     if n_blocks > 0 {
         let expected_table_offset = aligned_end(base.values_u32_offset, base.values_u32_bytes)
             .ok_or_else(|| format_error(path, "section layout overflows usize"))?;
@@ -483,6 +483,9 @@ pub fn mmap_shared_cache_with(
             .checked_mul(BLOCK_ENTRY_SIZE)
             .ok_or_else(|| format_error(path, "block table size overflows usize"))?;
         let table_range = range(path, &mmap, blocks_offset, table_bytes, "block table")?;
+        entries
+            .try_reserve_exact(n_blocks)
+            .map_err(|_| format_error(path, "cannot reserve block table"))?;
         for entry in mmap[table_range].as_chunks::<BLOCK_ENTRY_SIZE>().0 {
             entries.push(BlockEntry::decode(entry).map_err(|m| format_error(path, &m))?);
         }

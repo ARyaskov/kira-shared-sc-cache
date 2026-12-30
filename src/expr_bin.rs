@@ -636,7 +636,10 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
             expected: usize::MAX,
             actual: mmap.len(),
         })?;
-    let expected_bytes = HEADER_LEN_V1 + values_len * 4;
+    let expected_bytes = values_len
+        .checked_mul(4)
+        .and_then(|size| HEADER_LEN_V1.checked_add(size))
+        .ok_or_else(|| format_error(path, "legacy expression layout overflows usize"))?;
     if expected_bytes != mmap.len() {
         return Err(ExprBinError::SizeMismatch {
             path: path.to_path_buf(),
@@ -645,6 +648,9 @@ fn open_v1(path: &Path, mmap: Mmap) -> Result<ExprBinMmap, ExprBinError> {
         });
     }
 
+    // SAFETY: the legacy header is aligned and the exact element count was checked.
+    let values = unsafe { section_slice::<f32>(&mmap, &(HEADER_LEN_V1..expected_bytes)) };
+    validate_finite(path, values)?;
     Ok(ExprBinMmap {
         mmap,
         version: 1,

@@ -17,11 +17,24 @@ use std::fmt;
 
 use crate::bytes::read_u32;
 
+fn blob_start(count: usize) -> Option<usize> {
+    count.checked_add(2)?.checked_mul(4)
+}
+
 /// Encode `strings` into a table. Fails when the blob exceeds `u32` range.
 pub(crate) fn encode_string_table(strings: &[String]) -> Result<Vec<u8>, String> {
     let count = u32::try_from(strings.len()).map_err(|_| "string table count exceeds u32 range")?;
-    let total_bytes: usize = strings.iter().map(|s| s.len()).sum();
-    let mut out = Vec::with_capacity(4 + (strings.len() + 1) * 4 + total_bytes);
+    let total_bytes = strings
+        .iter()
+        .try_fold(0usize, |sum, s| sum.checked_add(s.len()))
+        .filter(|&len| u32::try_from(len).is_ok())
+        .ok_or("string table exceeds u32 range")?;
+    let size = blob_start(strings.len())
+        .and_then(|n| n.checked_add(total_bytes))
+        .ok_or("string table size overflow")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size)
+        .map_err(|_| "cannot reserve string table")?;
     out.extend_from_slice(&count.to_le_bytes());
 
     let mut blob: Vec<u8> = Vec::with_capacity(total_bytes);
@@ -81,10 +94,8 @@ impl<'a> StringTableView<'a> {
                 "{field_name} count mismatch: expected {expected}, got {count}"
             ));
         }
-        let offsets_len = (count + 1)
-            .checked_mul(4)
-            .ok_or_else(|| format!("{field_name} offsets overflow"))?;
-        let blob_offset = 4 + offsets_len;
+        let blob_offset =
+            blob_start(count).ok_or_else(|| format!("{field_name} offsets overflow"))?;
         if table.len() < blob_offset {
             return Err(format!("{field_name} offsets truncated"));
         }
