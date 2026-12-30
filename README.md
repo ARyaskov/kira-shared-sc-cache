@@ -351,3 +351,10 @@ Detailed format contract is documented in:
 ## License
 
 MIT
+
+### Validation targets
+
+`cargo test --test mutation` exercises this checkout. It generates sparse
+and dense inputs, mutates serialized fields and checks failed replacements.
+The separate fuzz workspace targets the published reader pinned in
+`fuzz/Cargo.toml`. Its smoke job is a compatibility check for that release.
