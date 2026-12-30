@@ -46,6 +46,10 @@ pub(super) fn parse_header(
         return Err(format_error(path, "header_crc64 mismatch"));
     }
 
+    if header[136..].iter().any(|&v| v != 0) {
+        return Err(format_error(path, "nonzero reserved header bytes"));
+    }
+
     // Section placement is verified against the canonical layout by the caller.
     Ok(SharedCacheHeader {
         version_major: VERSION_MAJOR,

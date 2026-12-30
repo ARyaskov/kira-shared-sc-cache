@@ -184,6 +184,24 @@ fn decode_shared_cache(
         ));
     }
 
+    if options.validate_content
+        && !crate::bytes::zero_padding(
+            mmap,
+            HEADER_SIZE,
+            [
+                (genes_table_offset, genes_table_bytes),
+                (barcodes_table_offset, barcodes_table_bytes),
+                (col_ptr_offset, layout.col_ptr_bytes),
+                (row_idx_offset, layout.row_idx_bytes),
+                (values_u32_offset, layout.values_u32_bytes),
+                (blocks_offset, table_bytes),
+            ]
+            .into_iter()
+            .chain(layout.blocks.iter().map(|r| (r.start, r.len()))),
+        )
+    {
+        return Err(format_error(path, "nonzero section padding"));
+    }
     let data_crc64 = parsed.data_crc64;
     let (genes_table, barcodes_table, col_ptr_range, row_idx_range, values_u32_range, blocks) =
         crate::crc64::checked_payload(

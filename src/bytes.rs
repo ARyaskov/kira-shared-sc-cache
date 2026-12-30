@@ -3,6 +3,28 @@
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 
+/// Visit only gaps in an already checked canonical layout, including empty sections.
+pub(crate) fn zero_padding(
+    bytes: &[u8],
+    start: usize,
+    sections: impl IntoIterator<Item = (usize, usize)>,
+) -> bool {
+    let mut end = start;
+    for (offset, len) in sections {
+        if !bytes
+            .get(end..offset)
+            .is_some_and(|pad| pad.iter().all(|&b| b == 0))
+        {
+            return false;
+        }
+        let Some(next) = offset.checked_add(len) else {
+            return false;
+        };
+        end = next;
+    }
+    end == bytes.len()
+}
+
 /// Every section starts on a 64-byte boundary.
 pub(crate) const ALIGNMENT: usize = 64;
 pub(crate) const ZERO_PAD: [u8; ALIGNMENT] = [0u8; ALIGNMENT];

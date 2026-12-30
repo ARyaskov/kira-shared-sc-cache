@@ -203,6 +203,22 @@ fn decode_dense(
     }
 
     let expected_data_crc = read_u64(header, 96);
+    if policy == ExprOpenMode::Strict
+        && !crate::bytes::zero_padding(
+            mmap,
+            HEADER_LEN,
+            [
+                (HEADER_LEN, values_bytes),
+                (gene_names_offset, gene_names_bytes),
+                (sample_names_offset, sample_names_bytes),
+                (ids_offset, ids_bytes),
+            ]
+            .into_iter()
+            .filter(|&(offset, _)| offset != 0),
+        )
+    {
+        return Err(format_error(path, "nonzero section padding"));
+    }
     let strict = policy == ExprOpenMode::Strict;
     let values_range =
         check_range(mmap, HEADER_LEN, values_bytes, "values").map_err(|m| format_error(path, m))?;
