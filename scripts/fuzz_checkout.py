@@ -34,7 +34,9 @@ def main():
                 stdout=subprocess.PIPE if capture else None, text=True,
             ).stdout
 
-        graph = json.loads(cargo("metadata", "--format-version", "1", "--locked", capture=True))
+        # Resolve the checkout override only in the temporary workspace.
+        # The committed lock continues to describe the published crate.
+        graph = json.loads(cargo("metadata", "--format-version", "1", capture=True))
         sources = [Path(p["manifest_path"]).resolve() for p in graph["packages"]
                    if p["name"] == "kira-shared-sc-cache"]
         if sources != [ROOT / "Cargo.toml"]:

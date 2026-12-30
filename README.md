@@ -369,8 +369,8 @@ invalid inputs with recomputed checksums.
 
 ### Upgrading pipeline readers
 
-See the [compatibility checks](scripts/compat/README.md) for the reader-first
-migration from 0.2.1 and tests against three downstream command-line tools.
+See the [compatibility checks](scripts/compat/README.md) for locked registry builds
+and integration tests against three downstream command-line tools.
 
 
 ### Scientific validation

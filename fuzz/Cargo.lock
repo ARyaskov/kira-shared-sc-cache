@@ -56,6 +56,8 @@ dependencies = [
 [[package]]
 name = "kira-shared-sc-cache"
 version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bbec6be2c14e83e683f9de554f7bf665e5668844b704ca09e29d998d6ad2962"
 dependencies = [
  "memmap2",
  "thiserror",
