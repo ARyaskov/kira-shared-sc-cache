@@ -1,3 +1,5 @@
+//! Strict and trusted reads regression tests.
+
 mod common;
 use kira_shared_sc_cache::{
     expr_bin::{ExprOpenMode, mmap_expr_bin_with},

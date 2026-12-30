@@ -1,3 +1,5 @@
+//! Layer name validation regression tests.
+
 mod common;
 use kira_shared_sc_cache::*;
 #[test]

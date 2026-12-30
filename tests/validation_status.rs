@@ -1,3 +1,5 @@
+//! Validation status and block dimensions regression tests.
+
 mod common;
 use kira_shared_sc_cache::*;
 #[test]
@@ -26,9 +28,13 @@ fn trusted_open_checks_shapes_and_reports_validation() {
     // Shrink the middle block by one element without moving the following aligned section.
     b[table + 80..table + 88].copy_from_slice(&8u64.to_le_bytes());
     std::fs::write(&path, b).unwrap();
-    let err = open(SharedCacheOpenOptions::TRUSTED)
-        .err()
-        .unwrap()
-        .to_string();
-    assert!(err.contains("GeneTotals"), "{err}");
+    assert!(matches!(
+        open(SharedCacheOpenOptions::TRUSTED),
+        Err(SharedCacheError::StatisticsLength {
+            block: "GeneTotals",
+            entries: 2,
+            bytes: 8,
+            ..
+        })
+    ));
 }

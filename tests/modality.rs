@@ -1,3 +1,5 @@
+//! Per-assay statistics regression tests.
+
 mod common;
 use kira_shared_sc_cache::{modality::*, *};
 #[test]
