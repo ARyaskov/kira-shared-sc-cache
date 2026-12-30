@@ -1,48 +1,64 @@
-//! Atomic file replacement: write a temporary sibling, fsync, rename.
-
+//! Write to an exclusively created sibling. Only the final rename is visible to readers.
 use std::fs::File;
+use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Temporary file next to `path` so that the final `rename` stays on one
-/// filesystem and is atomic. `None` when `path` has no file name.
-pub(crate) fn temp_sibling_path(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?;
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    Some(path.with_file_name(tmp_name))
+struct Pending(PathBuf);
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
-/// Run `write` against a temporary sibling of `path`, then rename it onto
-/// `path`. The temporary file is removed on any failure; on success the
-/// parent directory is fsynced (unix) so the new entry is durable.
+fn reserve(path: &Path) -> std::io::Result<(Pending, File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if path.file_name().is_none() {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "missing cache file name",
+        ));
+    }
+    for _ in 0..128 {
+        let tmp = path.with_file_name(format!(
+            ".kira-cache-{}-{}.tmp",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        if tmp == path {
+            continue;
+        }
+        match File::create_new(&tmp) {
+            Ok(file) => return Ok((Pending(tmp), file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::AlreadyExists,
+        "temporary cache names exhausted",
+    ))
+}
+
+/// The serializer flushes and syncs its handle before returning. A directory
+/// sync error is reported after publication and does not roll back the rename.
 pub(crate) fn replace_atomically<E>(
     path: &Path,
-    tmp_path: &Path,
-    write: impl FnOnce(&Path) -> Result<(), E>,
-    io_error: impl Fn(std::io::Error) -> E,
+    write: impl FnOnce(File) -> Result<(), E>,
+    io_error: impl Fn(Error) -> E,
 ) -> Result<(), E> {
-    let result = write(tmp_path).and_then(|()| std::fs::rename(tmp_path, path).map_err(&io_error));
-    if result.is_err() {
-        let _ = std::fs::remove_file(tmp_path);
-        return result;
-    }
-    sync_parent_dir(path);
-    Ok(())
-}
-
-/// Best-effort durability of the directory entry created by `rename`.
-fn sync_parent_dir(path: &Path) {
+    let (tmp, file) = reserve(path).map_err(&io_error)?;
+    write(file)?;
+    std::fs::rename(&tmp.0, path).map_err(&io_error)?;
     #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && let Ok(dir) = File::open(if parent.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            parent
-        })
     {
-        let _ = dir.sync_all();
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io_error)?;
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    Ok(())
 }

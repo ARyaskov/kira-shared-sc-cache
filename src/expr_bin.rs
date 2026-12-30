@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use thiserror::Error;
 
-use crate::atomic::{replace_atomically, temp_sibling_path};
+use crate::atomic::replace_atomically;
 use crate::bytes::{
     ALIGNMENT, ZERO_PAD, check_range, le_bytes, read_f32, read_u32, read_u64, section_slice,
     to_usize, write_at, write_f32, write_u32, write_u64,
@@ -499,11 +499,8 @@ pub fn write_expr_bin_with_metadata(
         sample_names.as_ref().map(Vec::len),
     )?;
 
-    let tmp_path =
-        temp_sibling_path(path).ok_or_else(|| format_error(path, "cache path has no file name"))?;
     replace_atomically(
         path,
-        &tmp_path,
         |tmp| {
             write_file(
                 tmp,
@@ -525,7 +522,7 @@ pub fn write_expr_bin_with_metadata(
 
 #[allow(clippy::too_many_arguments)]
 fn write_file(
-    tmp_path: &Path,
+    file: File,
     path: &Path,
     input: &ExprBinWriteInput<'_>,
     genes: u32,
@@ -538,7 +535,6 @@ fn write_file(
         path: path.to_path_buf(),
         source,
     };
-    let file = File::create(tmp_path).map_err(io)?;
     file.set_len(layout.file_bytes as u64).map_err(io)?;
     let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
     let mut hasher = Crc64Ecma::new();

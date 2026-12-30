@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use memmap2::Mmap;
 use thiserror::Error;
 
-use crate::atomic::{replace_atomically, temp_sibling_path};
+use crate::atomic::replace_atomically;
 use crate::blocks::{
     BLOCK_ENTRY_SIZE, BLOCK_NAME_MAX, BlockEntry, BlockKind, Layer, LayerDtype, LayerInput,
     LayerMeta, LayerValues, Provenance,
@@ -1018,11 +1018,8 @@ pub fn write_shared_cache(
         &block_sizes,
     )?;
 
-    let tmp_path =
-        temp_sibling_path(path).ok_or_else(|| format_error(path, "cache path has no file name"))?;
     replace_atomically(
         path,
-        &tmp_path,
         |tmp| {
             write_cache_file(
                 tmp,
@@ -1041,13 +1038,13 @@ pub fn write_shared_cache(
     )
 }
 
-/// Serialize the cache into `tmp_path`; `path` is only used for error context.
+/// Serialize the cache into the reserved file; `path` is only used for error context.
 ///
 /// Sections are written in canonical order while a running CRC covers every
 /// payload byte, including the zero padding between sections, so the header
 /// (written last) carries the checksum of exactly `header_size..file_bytes`.
 fn write_cache_file(
-    tmp_path: &Path,
+    file: File,
     path: &Path,
     input: &SharedCacheWriteInput<'_>,
     genes_table: &[u8],
@@ -1060,7 +1057,6 @@ fn write_cache_file(
         source,
     };
 
-    let file = File::create(tmp_path).map_err(io)?;
     file.set_len(layout.file_bytes as u64).map_err(io)?;
     let mut writer = BufWriter::with_capacity(WRITE_BUF, file);
     let mut hasher = Crc64Ecma::new();
