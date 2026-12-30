@@ -21,3 +21,10 @@ Optional stable row IDs set flag bit 8 and store an offset and byte count as
 two little-endian u64 fields at 112 and 120. The final 64-byte-aligned string
 table has one unique nonblank ID per row. Without the flag those fields
 remain zero. Display names may repeat.
+
+For log-normalized nonnegative input and a positive pseudocount p, the
+minimum is log(p) in the specified base. A zero pseudocount has no finite
+lower bound. A positive scale factor declares normalization to a fixed
+column sum S, so the maximum is log(S + p). Use a zero scale for a variable
+size factor without that guarantee. Bounds allow one float32 rounding step,
+except that log1p of counts must never be negative.

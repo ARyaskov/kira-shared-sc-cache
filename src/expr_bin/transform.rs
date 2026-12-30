@@ -158,6 +158,31 @@ impl ExprTransform {
         ..Self::UNKNOWN
     };
 
+    // A positive scale denotes a fixed target column sum. Compute bounds
+    // once per matrix, allowing one f32 step for rounded logarithms.
+    pub(super) fn log_bounds(self) -> Result<(f32, f32), &'static str> {
+        let log: fn(f64) -> f64 = match self.log_base {
+            LogBase::Natural => f64::ln,
+            LogBase::Log2 => f64::log2,
+            LogBase::Log10 => f64::log10,
+            LogBase::None => return Err("LogNormalized requires a log_base"),
+        };
+        let p = f64::from(self.pseudocount);
+        let min = if p == 0.0 {
+            f32::NEG_INFINITY
+        } else if p == 1.0 {
+            0.0
+        } else {
+            (log(p) as f32).next_down()
+        };
+        let max = if self.scale_factor == 0.0 {
+            f32::INFINITY
+        } else {
+            (log(p + f64::from(self.scale_factor)) as f32).next_up()
+        };
+        Ok((min, max))
+    }
+
     /// Internal consistency of the descriptor.
     pub(super) fn validate(&self) -> Result<(), String> {
         let finite_non_negative = |v: f32, what: &str| {

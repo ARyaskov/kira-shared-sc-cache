@@ -240,10 +240,10 @@ impl ExprBinMmap {
 fn validate_values(
     path: &Path,
     values: &[f32],
-    kind: ExprTransformKind,
+    transform: ExprTransform,
 ) -> Result<(), ExprBinError> {
     const MAX_EXACT_COUNT: f32 = 16_777_216.0;
-    let (valid, message) = match kind {
+    let (valid, message) = match transform.kind {
         ExprTransformKind::RawCounts => (
             values
                 .iter()
@@ -254,6 +254,15 @@ fn validate_values(
             values.iter().all(|v| v.is_finite() && *v >= 0.0),
             "count estimates and size-factor normalized values must be finite and nonnegative",
         ),
+        ExprTransformKind::LogNormalized => {
+            let (min, max) = transform.log_bounds().map_err(|m| format_error(path, m))?;
+            (
+                values
+                    .iter()
+                    .all(|&v| v.is_finite() && v >= min && v <= max),
+                "log-normalized value outside the declared transform range",
+            )
+        }
         _ => return validate_finite(path, values),
     };
     if valid {

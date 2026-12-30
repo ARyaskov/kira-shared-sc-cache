@@ -45,7 +45,7 @@ pub fn write_expr_bin_with_ids(
     input: &ExprBinWriteInput<'_>,
     feature_ids: Option<&[String]>,
 ) -> Result<(), ExprBinError> {
-    validate_values(path, input.values, input.transform.kind)?;
+    validate_values(path, input.values, input.transform)?;
     write_dense(
         path,
         DenseInput {

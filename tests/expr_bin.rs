@@ -413,3 +413,57 @@ fn spliceqc_scratch_format_has_a_specific_diagnostic() {
     let message = mmap_expr_bin(&file).unwrap_err().to_string();
     assert!(message.contains("KIRAEXP1") && message.contains("KIRAMTX"));
 }
+
+#[test]
+fn log_bounds_apply_on_write_and_strict_read_including_resigned_files() {
+    let path = temp_file("log_range");
+    let write = |v, transform| {
+        write_expr_bin_with_metadata(
+            &path,
+            &ExprBinWriteInput {
+                genes: 1,
+                samples: 1,
+                values: &[v],
+                transform,
+                ..Default::default()
+            },
+        )
+    };
+    for (transform, upper) in [
+        (ExprTransform::LOG1P_CP10K, 10001_f32.ln()),
+        (ExprTransform::LOG1P_CPM, 1000001_f32.ln()),
+    ] {
+        write(0., transform).unwrap();
+        write(upper.next_up(), transform).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        for bad in [-1., -f32::MIN_POSITIVE, upper + 0.001, 20.] {
+            assert!(write(bad, transform).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let mut invalid = bytes.clone();
+            invalid[128..132].copy_from_slice(&bad.to_le_bytes());
+            resign(&mut invalid);
+            std::fs::write(&path, invalid).unwrap();
+            assert!(mmap_expr_bin(&path).is_err());
+            std::fs::write(&path, &bytes).unwrap();
+        }
+    }
+    for (log_base, p) in [(LogBase::Log2, 0.5), (LogBase::Log10, 0.1)] {
+        let t = ExprTransform {
+            log_base,
+            pseudocount: p,
+            scale_factor: 0.,
+            ..ExprTransform::LOG1P_CP10K
+        };
+        write(-1., t).unwrap();
+        write(20., t).unwrap();
+        assert!(write(-1.1, t).is_err());
+        write(
+            -12.,
+            ExprTransform {
+                pseudocount: 0.,
+                ..t
+            },
+        )
+        .unwrap();
+    }
+}

@@ -184,7 +184,7 @@ pub(super) fn open_dense(
             if strict && value_type == ValueType::F32 {
                 // SAFETY: aligned offset and exact float byte count checked above.
                 let values = unsafe { section_slice::<f32>(&mmap, &values_range) };
-                validate_values(path, values, transform.kind)?;
+                validate_values(path, values, transform)?;
             }
             Ok(())
         },
