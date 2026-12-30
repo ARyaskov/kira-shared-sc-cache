@@ -63,6 +63,23 @@ def digest(path):
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
+def feature_columns(path):
+    rows = [line.split("\t") for line in read_text(path)]
+    legacy = path.name.removesuffix(".gz") == "genes.tsv"
+    min_columns = 2 if legacy else 3
+    for line, row in enumerate(rows, 1):
+        if len(row) < min_columns or (legacy and len(row) != min_columns):
+            raise ValueError(f"{path.name}:{line} must have "
+                             + ("two columns" if legacy else "an ID, name and feature type"))
+        if not row[0].strip() or not row[1].strip() or (not legacy and not row[2].strip()):
+            raise ValueError(f"{path.name}:{line} contains a blank feature field")
+    return {
+        "ids": [row[0] for row in rows],
+        "symbols": [row[1] for row in rows],
+        "types": ["Gene Expression" if legacy else row[2] for row in rows],
+    }
+
+
 def load_mex(directory):
     matrix_file = source_file(directory, "matrix.mtx")
     features_file = source_file(directory, "features.tsv", "genes.tsv")
@@ -78,19 +95,12 @@ def load_mex(directory):
     matrix.sort_indices()
     if matrix.nnz != coordinates.nnz:
         raise ValueError("source contains duplicate coordinates")
-    features = [line.split("\t") for line in read_text(features_file)]
-    if not all(len(row) >= 2 for row in features):
-        raise ValueError("feature rows must contain an ID and a display name")
-    names = {
-        "ids": [row[0] for row in features],
-        "symbols": [row[1] for row in features],
-        "types": [row[2] if len(row) >= 3 else "Gene Expression" for row in features],
-        "barcodes": read_text(barcodes_file),
-    }
+    names = feature_columns(features_file)
+    names["barcodes"] = read_text(barcodes_file)
     if matrix.shape != (len(names["ids"]), len(names["barcodes"])):
         raise ValueError("matrix dimensions differ from the MEX axis tables")
     for axis in ("ids", "barcodes"):
-        if not all(names[axis]) or len(set(names[axis])) != len(names[axis]):
+        if any(not key.strip() for key in names[axis]) or len(set(names[axis])) != len(names[axis]):
             raise ValueError(f"{axis} must contain nonempty unique keys")
     return matrix, names, {
         path.name: digest(path)
@@ -98,11 +108,69 @@ def load_mex(directory):
     }
 
 
-def write_oracle(directory, matrix, names):
+def spread(indices, scores, limit):
+    """Select equally spaced ranks, retaining both extremes."""
+    ordered = indices[np.argsort(scores[indices], kind="stable")]
+    if len(ordered) <= limit:
+        return ordered
+    if limit <= 1:
+        return ordered[-limit:] if limit else ordered[:0]
+    positions = np.arange(limit, dtype=np.int64) * (len(ordered) - 1) // (limit - 1)
+    return ordered[positions]
+
+
+def select_expression(matrix, names):
+    rna_indices = np.flatnonzero(np.asarray(names["types"]) == "Gene Expression")
+    if not len(rna_indices):
+        raise ValueError("validation requires at least one Gene Expression row")
+    if matrix.shape[1] == 0:
+        raise ValueError("validation requires at least one cell")
+    rna = matrix[rna_indices]
+    row_counts = np.asarray(matrix.sum(axis=1)).ravel()
+    column_counts = np.asarray(rna.sum(axis=0)).ravel()
+
+    # Include frequently observed features as well as low and high positive count ranks.
+    positive_rows = rna_indices[row_counts[rna_indices] > 0]
+    detected = matrix.getnnz(axis=1)
+    frequent = np.argsort(-detected[positive_rows], kind="stable")[:16]
+    anchors = positive_rows[frequent]
+    zero_rows = rna_indices[row_counts[rna_indices] == 0][:1]
+    remaining = np.setdiff1d(positive_rows, anchors, assume_unique=True)
+    rows = np.sort(np.concatenate((
+        anchors,
+        zero_rows,
+        spread(remaining, row_counts, 64 - len(anchors) - len(zero_rows)),
+    )))
+
+    # A zero RNA library can still contain ADT counts. Exercise both cases when present.
+    total_counts = np.asarray(matrix.sum(axis=0)).ravel()
+    zero_cells = np.concatenate((
+        np.flatnonzero((column_counts == 0) & (total_counts == 0))[:1],
+        np.flatnonzero((column_counts == 0) & (total_counts > 0))[:1],
+    ))
+    positive_cells = np.flatnonzero(column_counts > 0)
+    mixed = positive_cells[column_counts[positive_cells] != total_counts[positive_cells]]
+    rna_fraction = column_counts / np.maximum(total_counts, 1)
+    mixed_anchors = mixed[np.argsort(rna_fraction[mixed], kind="stable")[:8]]
+    remaining = np.setdiff1d(positive_cells, mixed_anchors, assume_unique=True)
+    cells = np.sort(np.concatenate((
+        mixed_anchors,
+        zero_cells,
+        spread(remaining, column_counts, 127 - len(mixed_anchors) - len(zero_cells)),
+    )))
+    return rows, cells
+
+
+def write_oracle(directory, matrix, names, selection, provenance):
     directory.mkdir()
     for name, values in names.items():
         (directory / f"{name}.txt").write_text("\n".join(values) + "\n", encoding="utf-8")
+    for name, value in provenance.items():
+        (directory / f"{name.replace('_', '-')}.txt").write_text(value, encoding="utf-8")
+    rows, cells = selection
     for name, array, dtype in (
+        ("selected-rows.u32", rows, "<u4"),
+        ("selected-cells.u32", cells, "<u4"),
         ("pointers.u64", matrix.indptr, "<u8"),
         ("indices.u32", matrix.indices, "<u4"),
         ("counts.u32", matrix.data, "<u4"),
@@ -118,7 +186,7 @@ def strings(data, offset, length):
     return [bytes(blob[low:high]).decode("utf-8") for low, high in zip(offsets[:-1], offsets[1:])]
 
 
-def verify_cache(path, matrix, names):
+def verify_cache(path, matrix, names, expected_provenance):
     data = path.read_bytes()
     magic, major, minor = struct.unpack_from("<4sHH", data)
     if magic != b"KORG" or (major, minor) != (1, 0):
@@ -145,8 +213,9 @@ def verify_cache(path, matrix, names):
     exact(names["types"], strings(data, *blocks[2]), "KORG feature types")
     provenance = strings(data, *blocks[3])
     metadata = dict(zip(provenance[::2], provenance[1::2], strict=True))
-    if metadata.get("matrix_state") != "filtered":
-        raise ValueError("expected filtered matrix provenance")
+    # An omitted field is the on-disk representation of unknown provenance.
+    if metadata != expected_provenance:
+        raise ValueError(f"KORG provenance differs: {metadata!r} != {expected_provenance!r}")
     for kind, oracle, dtype, label in (
         (4, np.asarray(matrix.sum(axis=0)).ravel(), "<u8", "library sizes"),
         (5, np.asarray(matrix.sum(axis=1)).ravel(), "<u8", "gene totals"),
@@ -178,34 +247,36 @@ def verify_h5ad(path, counts, matrix, names):
     exact(oracle.data, reopened.X.data, "H5AD counts")
 
 
-def verify_expression(path, matrix, names, with_scanpy):
+def verify_expression(path, matrix, names, selection, with_scanpy):
     data = path.read_bytes()
     if data[:8] != b"KIRAMTX\x00":
         raise ValueError("expected KIRAMTX expression cache")
-    version, genes, cells, mode, transform, base, scale, pseudocount = struct.unpack_from(
+    version, genes, samples, flags, transform, base, scale, pseudocount = struct.unpack_from(
         "<6I2f", data, 8
     )
-    exact((1, 3, 3, 1, 10000, 1), (version, mode, transform, base, scale, pseudocount),
-          "expression metadata")
+    exact((1, 3 | (1 << 8), 3, 1, 10000, 1),
+          (version, flags, transform, base, scale, pseudocount), "expression metadata")
     start, length, gs, gl, bs, bl = struct.unpack_from("<6Q", data, 40)
-    values = np.frombuffer(memoryview(data)[start:start + length], "<f4").reshape(genes, cells)
+    fs, fl = struct.unpack_from("<2Q", data, 112)
+    values = np.frombuffer(memoryview(data)[start:start + length], "<f4").reshape(genes, samples)
     rna = np.asarray(names["types"]) == "Gene Expression"
     total = np.asarray(matrix[rna].sum(axis=0)).ravel()
     all_modalities = np.asarray(matrix.sum(axis=0)).ravel()
-    rows = np.flatnonzero(rna & (matrix.getnnz(axis=1) != 0))[:64]
-    exact((len(rows), min(matrix.shape[1], 127)), (genes, cells), "expression shape")
-    exact(np.asarray(names["ids"])[rows], strings(data, gs, gl), "expression row IDs")
-    exact(names["barcodes"][:cells], strings(data, bs, bl), "expression cell IDs")
-    raw = matrix[rows, :cells].toarray().astype(np.float64)
-    ratio = np.divide(10000 * raw, total[:cells], out=np.zeros_like(raw),
-                      where=total[:cells] > 0)
+    rows, cells = selection
+    exact((len(rows), len(cells)), (genes, samples), "expression shape")
+    exact(np.asarray(names["symbols"])[rows], strings(data, gs, gl), "expression row symbols")
+    exact(np.asarray(names["ids"])[rows], strings(data, fs, fl), "expression row IDs")
+    exact(np.asarray(names["barcodes"])[cells], strings(data, bs, bl), "expression cell IDs")
+    raw = matrix[rows][:, cells].toarray().astype(np.float64)
+    ratio = np.divide(10000 * raw, total[cells], out=np.zeros_like(raw),
+                      where=total[cells] > 0)
     expected = np.log1p(ratio).astype(np.float32)
     np.testing.assert_allclose(values, expected, rtol=1e-6, atol=1e-7)
     scanpy_result = {}
     if with_scanpy:
         import scanpy as sc
 
-        reference = ad.AnnData(matrix[rna, :cells].T.tocsr().astype(np.float64))
+        reference = ad.AnnData(matrix[rna][:, cells].T.tocsr().astype(np.float64))
         sc.pp.normalize_total(reference, target_sum=1e4)
         sc.pp.log1p(reference)
         rna_rows = np.searchsorted(np.flatnonzero(rna), rows)
@@ -218,9 +289,40 @@ def verify_expression(path, matrix, names, with_scanpy):
     return {
         **scanpy_result,
         "expression_values_checked": int(expected.size),
+        "nonzero_expression_values_checked": int(np.count_nonzero(expected)),
         "max_absolute_error": float(np.max(np.abs(values - expected))),
         "cells_with_non_rna_counts": int(np.count_nonzero(total != all_modalities)),
+        "selected_zero_rna_libraries": int(np.count_nonzero(total[cells] == 0)),
+        "largest_selected_count": int(raw.max()),
         "rna_umis": int(total.sum()),
+    }
+
+
+def expression_manifest(path, selection, names, source_sha256, provenance, cache_sha256):
+    rows, cells = selection
+    return {
+        "schema_version": 1,
+        "expression_sha256": digest(path),
+        "source_cache_sha256": cache_sha256,
+        "source_sha256": source_sha256,
+        "source_provenance": {
+            "producer": provenance.get("producer"),
+            "matrix_state": provenance.get("matrix_state", "unknown"),
+        },
+        "assay": "Gene Expression",
+        "normalization": {
+            "transform": "log1p",
+            "target_sum": 10000,
+            "denominator": "sum of counts across all RNA features in each cell",
+            "zero_library": "emit zeros",
+            "aggregation": "none",
+            "order": ["select assay", "normalize per cell", "apply log1p", "subset axes"],
+        },
+        "selection": {
+            "feature_ids": [names["ids"][row] for row in rows],
+            "feature_symbols": [names["symbols"][row] for row in rows],
+            "cell_ids": [names["barcodes"][cell] for cell in cells],
+        },
     }
 
 
@@ -250,15 +352,30 @@ def main():
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--scanpy", action="store_true", help="also compare with Scanpy CP10K")
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--producer", help="explicit source tool name")
+    parser.add_argument("--matrix-state", choices=("unknown", "raw", "filtered"), default="unknown")
+    parser.add_argument("--manifest", type=Path, help="expression sidecar path (default: REPORT.expr.json)")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
+    manifest = args.manifest or args.report.with_name(f"{args.report.name}.expr.json")
+    if manifest.resolve() == args.report.resolve():
+        parser.error("--report and --manifest must name different files")
+    provenance = {}
+    if args.producer is not None:
+        producer = args.producer.strip()
+        if not producer or any(c in producer for c in ("\n", "\r", "\x00")):
+            parser.error("--producer must be a nonblank single-line name")
+        provenance["producer"] = producer
+    if args.matrix_state != "unknown":
+        provenance["matrix_state"] = args.matrix_state
     qualify_comparator()
     matrix, names, digests = load_mex(args.mex)
+    selection = select_expression(matrix, names)
     with tempfile.TemporaryDirectory(prefix="kira-validate-mex-") as directory:
         work = Path(directory)
         oracle, output = work / "oracle", work / "output"
-        write_oracle(oracle, matrix, names)
+        write_oracle(oracle, matrix, names, selection, provenance)
         if args.baseline:
             # Alternate the order to reduce systematic drift in the filesystem cache.
             binaries = [(args.baseline.resolve(), work / "original"), (args.binary.resolve(), output)]
@@ -278,9 +395,12 @@ def main():
         exact(rna.getnnz(axis=0), np.fromfile(output / "detected.u32", "<u4"),
               "detected RNA features")
         cache = output / "kira-organelle.bin"
-        counts = verify_cache(cache, matrix, names)
+        counts = verify_cache(cache, matrix, names, provenance)
         verify_h5ad(output / "counts.h5ad", counts, matrix, names)
-        expression = verify_expression(output / "expr.bin", matrix, names, args.scanpy)
+        expr = output / "expr.bin"
+        expression = verify_expression(expr, matrix, names, selection, args.scanpy)
+        cache_sha256 = digest(cache)
+        sidecar = expression_manifest(expr, selection, names, digests, provenance, cache_sha256)
         result = {
             "source_sha256": digests,
             "features": matrix.shape[0],
@@ -289,7 +409,8 @@ def main():
             "total_umis": int(matrix.sum()),
             "feature_types": sorted(set(names["types"])),
             "cache_bytes": cache.stat().st_size,
-            "cache_sha256": digest(cache),
+            "cache_sha256": cache_sha256,
+            "expression_sha256": sidecar["expression_sha256"],
             "scipy": scipy.__version__,
             "anndata": package_version("anndata"),
             "numpy": np.__version__,
@@ -303,6 +424,7 @@ def main():
             result["baseline_medians"] = {
                 k: statistics.median(r[k] for r in baseline) for k in baseline[0]
             }
+        manifest.write_text(json.dumps(sidecar, indent=2) + "\n", encoding="utf-8")
         args.report.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
 
 

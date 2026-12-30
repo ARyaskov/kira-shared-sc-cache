@@ -1,10 +1,10 @@
 //! Write and read representative caches from validated 10x MEX inputs.
 
+use kira_shared_sc_cache::expr_bin::write_expr_bin_with_ids;
 use kira_shared_sc_cache::{
     ExprBinWriteInput, ExprCacheMode, ExprTransform, MatrixState, Provenance,
     SharedCacheOpenOptions, SharedCacheWriteInput, mmap_expr_bin, mmap_shared_cache,
-    mmap_shared_cache_with, read_shared_cache_header, write_expr_bin_with_metadata,
-    write_shared_cache,
+    mmap_shared_cache_with, read_shared_cache_header, write_shared_cache,
 };
 use std::error::Error;
 use std::fs;
@@ -38,6 +38,30 @@ fn measure<T, E>(operation: impl FnOnce() -> Result<T, E>) -> Result<Duration, E
     Ok(start.elapsed())
 }
 
+fn manifest_value(directory: &Path, name: &str) -> Result<Option<String>, Box<dyn Error>> {
+    let path = directory.join(name);
+    match fs::read_to_string(path) {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value.trim().to_owned())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn selected_axis(
+    directory: &Path,
+    name: &str,
+    axis_len: usize,
+) -> Result<Vec<usize>, Box<dyn Error>> {
+    let selected = numbers(directory, name, u32::from_le_bytes)?;
+    if selected.iter().any(|&index| index as usize >= axis_len)
+        || selected.windows(2).any(|p| p[0] >= p[1])
+    {
+        return Err(format!("{name} must contain strictly increasing in-bounds indices").into());
+    }
+    Ok(selected.into_iter().map(|index| index as usize).collect())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
@@ -56,8 +80,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let counts = numbers(oracle, "counts.u32", u32::from_le_bytes)?;
 
     let provenance = Provenance {
-        producer: Some("10x Genomics Cell Ranger".into()),
-        matrix_state: MatrixState::Filtered,
+        producer: manifest_value(oracle, "producer.txt")?,
+        matrix_state: match manifest_value(oracle, "matrix-state.txt")?.as_deref() {
+            None | Some("unknown") => MatrixState::Unknown,
+            Some("raw") => MatrixState::Raw,
+            Some("filtered") => MatrixState::Filtered,
+            Some(_) => return Err("matrix-state.txt must be unknown, raw, or filtered".into()),
+        },
         ..Default::default()
     };
     let inputs = SharedCacheWriteInput {
@@ -115,24 +144,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     ] {
         fs::write(output.join(name), data)?;
     }
-    // Select expressed RNA rows and cell columns in their original order.
-    // The normalization denominator includes all RNA features of the cell.
-    let gene_rows: Vec<_> = feature_types
+    // The validation driver selects strata. The denominator still covers all RNA rows.
+    let gene_rows = selected_axis(oracle, "selected-rows.u32", genes.len())?;
+    let cell_columns = selected_axis(oracle, "selected-cells.u32", barcodes.len())?;
+    if gene_rows
         .iter()
-        .zip(view.gene_totals().expect("gene totals"))
-        .enumerate()
-        .filter_map(|(row, (kind, total))| {
-            (kind == "Gene Expression" && *total != 0).then_some(row)
-        })
-        .take(64)
-        .collect();
-    let samples = barcodes.len().min(127);
-    let selected_names: Vec<_> = gene_rows
+        .any(|&row| feature_types[row] != "Gene Expression")
+    {
+        return Err("selected-rows.u32 must contain only Gene Expression rows".into());
+    }
+    let selected_names: Vec<_> = gene_rows.iter().map(|&row| genes[row].clone()).collect();
+    let selected_ids: Vec<_> = gene_rows
         .iter()
         .map(|&row| feature_ids[row].clone())
         .collect();
+    let selected_cells: Vec<_> = cell_columns
+        .iter()
+        .map(|&cell| barcodes[cell].clone())
+        .collect();
+    let samples = cell_columns.len();
     let mut expression = vec![0.0; gene_rows.len() * samples];
-    for cell in 0..samples {
+    for (output_column, &cell) in cell_columns.iter().enumerate() {
         let start = usize::try_from(col_ptr[cell])?;
         let end = usize::try_from(col_ptr[cell + 1])?;
         let total = rna.libsize[cell];
@@ -142,12 +174,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         for (output_row, &input_row) in gene_rows.iter().enumerate() {
             if let Ok(index) = row_idx[start..end].binary_search(&(input_row as u32)) {
                 let normalized = f64::from(counts[start + index]) * 1e4 / total as f64;
-                expression[output_row * samples + cell] = normalized.ln_1p() as f32;
+                expression[output_row * samples + output_column] = normalized.ln_1p() as f32;
             }
         }
     }
     let expr = output.join("expr.bin");
-    write_expr_bin_with_metadata(
+    write_expr_bin_with_ids(
         &expr,
         &ExprBinWriteInput {
             genes: gene_rows.len(),
@@ -156,10 +188,33 @@ fn main() -> Result<(), Box<dyn Error>> {
             mode: ExprCacheMode::Cell,
             transform: ExprTransform::LOG1P_CP10K,
             gene_names: Some(&selected_names),
-            sample_names: Some(&barcodes[..samples]),
+            sample_names: Some(&selected_cells),
         },
+        Some(&selected_ids),
     )?;
-    assert_eq!(mmap_expr_bin(&expr)?.values(), expression);
+    let dense = mmap_expr_bin(&expr)?;
+    assert_eq!(dense.values(), expression);
+    assert!(
+        dense
+            .gene_names()
+            .expect("symbols")
+            .iter()
+            .eq(selected_names.iter().map(String::as_str))
+    );
+    assert!(
+        dense
+            .feature_ids()
+            .expect("IDs")
+            .iter()
+            .eq(selected_ids.iter().map(String::as_str))
+    );
+    assert!(
+        dense
+            .sample_names()
+            .expect("barcodes")
+            .iter()
+            .eq(selected_cells.iter().map(String::as_str))
+    );
     println!(
         "{{\"write_ms\":{:.6},\"strict_ms\":{:.6},\"trusted_ms\":{:.6},\"header_ms\":{:.6}}}",
         write.as_secs_f64() * 1e3,

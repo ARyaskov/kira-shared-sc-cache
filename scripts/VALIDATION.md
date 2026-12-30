@@ -9,14 +9,20 @@ library sizes, per-feature totals and detection counts. AnnData then reads
 the exported cell-by-feature H5AD and verifies its sparse data and axis labels.
 Comparison controls detect a swapped barcode pair and an altered count.
 
-The example also writes a dense expression cache for up to 64 expressed
-RNA features across the first 127 cells. It uses natural-log CP10K based on
-the full RNA library of each cell. NumPy computes the numbers independently
-from the original MEX data, comparing all selected values at a relative
-tolerance of 1e-6 and an absolute tolerance of 1e-7. With `--scanpy`, the
-validator also checks against `normalize_total(target_sum=1e4)` followed by
-`log1p` on the RNA subset. RNA/ADT data exercise the
-distinction between RNA library size and the all-feature denominator.
+The example writes dense expression for up to 64 RNA features and 127 cells.
+Selection spans ranks of total counts, includes frequently detected genes,
+and retains cells with low RNA fractions when non-RNA counts are available.
+It also retains zero-expression features and zero RNA libraries when present,
+including a zero RNA library with positive ADT counts. Selected features
+and cells stay in their original order. RNA library size always uses the
+full RNA matrix before selecting output rows and columns.
+
+The NumPy oracle validates the dense values at a relative tolerance of
+1e-6 and an absolute tolerance of 1e-7. It checks row symbols, stable feature
+IDs and cell barcodes separately. With `--scanpy`, the validator also
+checks against `normalize_total(target_sum=1e4)` followed by `log1p` on the
+RNA subset. It reports the number of nonzero values checked and the largest
+source count in that subset.
 
 The dense expression check reads the shared `KIRAMTX` format. The sparse
 `KIRAEXP1` file produced in kira-spliceqc's scratch directory is a separate
@@ -30,12 +36,14 @@ implementation detail and requires that tool's own reader.
   Archive SHA-256 `12e507a7abed5d3d6c55b1836b24d52b311787b1b6f777f24086b9ee650ced54`.
 
 Extract each archive and use the directory containing `matrix.mtx[.gz]`,
-`barcodes.tsv[.gz]`, and `features.tsv[.gz]` or `genes.tsv[.gz]`.
+`barcodes.tsv[.gz]`, and `features.tsv[.gz]` or `genes.tsv[.gz]`. The modern
+`features.tsv` format requires an ID, a display name and a feature type.
+The legacy two-column `genes.tsv` format is interpreted as RNA.
 
 ## Run the comparison
 
-The paired run used Python 3.12 and the versions below. Use the same
-interpreter and package versions for both builds.
+The historical paired run used Python 3.12 and the package versions below.
+Use the same interpreter and package versions for both builds.
 
 ```sh
 python3 -m venv /tmp/kira-mex-validation
@@ -43,16 +51,30 @@ python3 -m venv /tmp/kira-mex-validation
   scipy==1.18.1 anndata==0.13.5 numpy==2.5.5 scanpy==1.12.6
 cargo build --release --example validate_mex
 /tmp/kira-mex-validation/bin/python scripts/validate_mex.py /path/to/mex \
-  --binary target/release/examples/validate_mex --scanpy --report /tmp/kira-mex.json
+  --binary target/release/examples/validate_mex --scanpy \
+  --producer '10x Genomics Cell Ranger' --matrix-state filtered \
+  --report /tmp/kira-mex.json
 ```
 
-Use `--baseline /path/to/old/validate_mex` to run paired measurements.
-The validator alternates execution order and compares final KORG and dense
-cache bytes by SHA-256. The baseline must write the same v1 formats and use the same input arrays
-and output files. For builds without `modality_stats`, calculate the RNA
-denominator by summing counts for gene-expression rows of each cell.
-The new reader also exports RNA library sizes and detection counts for
-comparison against SciPy in every cell outside timed sections.
+Use explicit source metadata when known. Omit the tool name and matrix state
+to leave both unknown. The validator does not infer that arbitrary inputs
+are filtered. The PBMC archives above document filtered cell matrices.
+
+The companion `REPORT.expr.json` (overridable with `--manifest`) records
+SHA-256 digests of the source files, KORG and the verified expression cache.
+It also records the selected keys, assay, denominator, transform, and
+aggregation order. The digest binds the manifest to the validated artifact.
+The verification caches are temporary. The main report and the companion
+manifest persist outside the temporary workspace.
+
+Use `--baseline /path/to/old/validate_mex` to alternate execution order and
+compare final KORG and dense cache bytes by SHA-256. Build both revisions
+with the same version of the validation example so they use identical
+provenance, selection, and output files. Historical reports from earlier
+examples used different metadata and expression selections. The reader
+exports RNA library sizes and detection counts for comparison against
+SciPy in every cell outside timed sections.
+
 Use source SHA-256, count totals and axis dimensions to verify both runs
 used the same input. The default seven repetitions each start a fresh
 process. Rust separately times a durable write and three opens immediately
@@ -60,6 +82,17 @@ afterwards. The opens measure a warm filesystem cache. Peak RSS is reported
 by `/usr/bin/time` for the whole Rust process, including input arrays and
 numeric checks. Compare medians on the same host and storage with other
 workloads idle. Timings do not include SciPy conversion or H5AD I/O.
+
+Run the driver regressions against the built example.
+
+```sh
+/tmp/kira-mex-validation/bin/python scripts/test_validate_mex.py target/release/examples/validate_mex
+```
+
+The synthetic MEX fixture covers duplicate display symbols with distinct
+stable IDs, raw and unknown provenance, a count of 4,294,967,295, an empty
+cell and an ADT-only cell. A negative control swaps stable feature IDs in
+the dense file while leaving the values and display symbols intact.
 
 ## Historical measurements for 1730a6b and 44b417e
 
