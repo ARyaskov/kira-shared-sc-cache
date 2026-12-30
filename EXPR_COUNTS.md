@@ -28,3 +28,14 @@ lower bound. A positive scale factor declares normalization to a fixed
 column sum S, so the maximum is log(S + p). Use a zero scale for a variable
 size factor without that guarantee. Bounds allow one float32 rounding step,
 except that log1p of counts must never be negative.
+
+Linear size-factor normalized values with a positive target S may not
+exceed S, allowing one float32 step. These per-value bounds are applied
+on writes and strict reads. Use
+`ExprBinMmap::validate_normalized_columns` to check the fixed target at the
+column level. This opt-in scan uses conservative rounding bounds in
+linear units and permits totals below the target for partial feature
+panels or empty libraries. It reports that no fixed target is available
+for variable size factors. If the denominator was computed from a feature
+subset that excludes some of the stored rows, use an unspecified target
+because the sum across all stored rows can exceed that target.

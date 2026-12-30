@@ -8,11 +8,13 @@ pub use dispatch::{
 };
 
 mod layout;
+mod normalization;
 mod reader;
 mod transform;
 mod writer;
 
 use layout::{Layout, canonical_layout};
+pub use normalization::NormalizationError;
 pub use reader::{ExprOpenMode, mmap_expr_bin, mmap_expr_bin_with, read_expr_bin_snapshot};
 use reader::{open_dense, read_dense_snapshot};
 pub use transform::{ExprCacheMode, ExprTransform, ExprTransformKind, LogBase};
@@ -259,10 +261,23 @@ fn validate_values(
                 .all(|v| (0.0..=MAX_EXACT_COUNT).contains(v) && v.fract() == 0.0),
             "raw counts must be finite nonnegative integers up to 2^24; use the u64 count format for larger counts",
         ),
-        ExprTransformKind::EstimatedCounts | ExprTransformKind::SizeFactorNormalized => (
-            values.iter().all(|v| v.is_finite() && *v >= 0.0),
-            "count estimates and size-factor normalized values must be finite and nonnegative",
+        ExprTransformKind::EstimatedCounts => (
+            values.iter().all(|&v| v.is_finite() && v >= 0.0),
+            "count estimates must be finite and nonnegative",
         ),
+        ExprTransformKind::SizeFactorNormalized => {
+            let max = if transform.scale_factor > 0.0 {
+                transform.scale_factor.next_up()
+            } else {
+                f32::INFINITY
+            };
+            (
+                values
+                    .iter()
+                    .all(|&v| v.is_finite() && v >= 0.0 && v <= max),
+                "size-factor normalized value outside the declared transform range",
+            )
+        }
         ExprTransformKind::LogNormalized => {
             let (min, max) = transform.log_bounds().map_err(|m| format_error(path, m))?;
             (

@@ -197,6 +197,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
     // SAFETY: The generated expression file is private to this run.
     let dense = unsafe { mmap_expr_bin(&expr) }?;
+    dense.validate_normalized_columns()?;
     assert_eq!(dense.values(), expression);
     assert!(
         dense
