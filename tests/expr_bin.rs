@@ -378,3 +378,13 @@ fn golden_bytes_are_deterministic() {
         crc64_ecma(&a)
     );
 }
+
+#[test]
+fn spliceqc_scratch_format_has_a_specific_diagnostic() {
+    let file = temp_file("spliceqc");
+    let mut bytes = [0; 32];
+    bytes[..8].copy_from_slice(b"KIRAEXP1");
+    std::fs::write(&file, bytes).unwrap();
+    let message = mmap_expr_bin(&file).unwrap_err().to_string();
+    assert!(message.contains("KIRAEXP1") && message.contains("KIRAMTX"));
+}

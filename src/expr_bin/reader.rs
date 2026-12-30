@@ -46,6 +46,12 @@ pub(super) fn map_dense_file(path: &Path) -> Result<Mmap, ExprBinError> {
         let _ = mmap.advise(memmap2::Advice::Sequential);
     }
 
+    if &mmap[..8] == b"KIRAEXP1" {
+        return Err(format_error(
+            path,
+            "KIRAEXP1 is a sparse kira-spliceqc scratch file, expected a dense KIRAMTX cache",
+        ));
+    }
     if &mmap[..8] != MAGIC {
         return Err(ExprBinError::InvalidMagic {
             path: path.to_path_buf(),

@@ -358,3 +358,8 @@ MIT
 and dense inputs, mutates serialized fields and checks failed replacements.
 The separate fuzz workspace targets the published reader pinned in
 `fuzz/Cargo.toml`. Its smoke job is a compatibility check for that release.
+
+### Upgrading pipeline readers
+
+See the [compatibility checks](scripts/compat/README.md) for the reader-first
+migration from 0.2.1 and tests against three downstream command-line tools.
