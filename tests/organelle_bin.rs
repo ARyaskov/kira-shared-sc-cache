@@ -1033,12 +1033,33 @@ fn trusted_open_skips_semantic_checks_but_keeps_structure() {
     };
     assert!(mmap_shared_cache_with(&path, &crc_only).is_err());
 
-    // Structural damage is rejected even when trusted: break the canonical layout.
-    let mut broken = bytes.clone();
+    // Never truncate a file while a reader has it mapped.
+    drop(view);
+    let mut broken = bytes;
     broken[88..96].copy_from_slice(&(values_offset as u64 + 64).to_le_bytes());
     resign(&mut broken);
     std::fs::write(&path, &broken).unwrap();
     assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
+}
+
+#[test]
+fn trusted_mapping_releases_the_file_for_replacement() {
+    let path = temp_file("trusted_rewrite");
+    write_tiny(&path);
+    let original = std::fs::read(&path).unwrap();
+    {
+        let view = mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).unwrap();
+        assert_eq!(view.values_u32(), &[1, 2, 4, 5]);
+    }
+
+    // Truncation fails on Windows if the mapping outlives the view.
+    File::create(&path).unwrap();
+    assert!(mmap_shared_cache_with(&path, &SharedCacheOpenOptions::TRUSTED).is_err());
+    std::fs::write(&path, original).unwrap();
+    assert_eq!(
+        mmap_shared_cache(&path).unwrap().values_u32(),
+        &[1, 2, 4, 5]
+    );
 }
 
 #[test]
