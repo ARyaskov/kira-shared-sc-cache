@@ -1,6 +1,16 @@
 # kira-shared-sc-cache
 
-Shared deterministic binary cache for Kira single-cell pipelines.
+`kira-shared-sc-cache` is a Rust library for sharing expression data between
+single-cell analysis tools. Write sparse counts or prepared dense expression
+values once, then validate and memory-map them in later QC and analysis steps.
+
+## Install
+
+Add the library from [crates.io](https://crates.io/crates/kira-shared-sc-cache) in your Rust project.
+
+```sh
+cargo add kira-shared-sc-cache
+```
 
 This release reads and writes only KORG v1 (1.0) and dense expression v1.
 Rebuild any existing caches from source data, even if their version fields
@@ -25,12 +35,6 @@ This crate is intended for reuse across Kira tools (`kira-organelle`, `kira-mito
 - Atomic writes (temporary sibling file + rename) for both formats: consumers never see a torn cache.
 - Unified cache naming helper for prefixed and non-prefixed datasets.
 - Stable Rust API (edition 2024, Rust 1.95+).
-
-## Install
-
-```bash
-cargo install kira-shared-sc-cache
-```
 
 ## Public API
 
